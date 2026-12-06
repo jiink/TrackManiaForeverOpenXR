@@ -809,6 +809,8 @@ struct CameraSettings {
     std::atomic<bool> farClipOverride{false};
     std::atomic<float> farClip{5000.0f};
     std::atomic<bool> disableClouds{false};
+    // Samples per pixel for TMFOXR's own eye targets: 0 (off), 2, 4 or 8.
+    std::atomic<int> eyeMsaaSamples{0};
     std::atomic<bool> horizonLock{true};
     std::atomic<float> horizonLockReleaseStart{35.0f};
     std::atomic<float> horizonLockReleaseEnd{70.0f};
@@ -1241,6 +1243,15 @@ std::string SettingsOverlayKeyDisplayName(UINT virtualKey) {
     return displayName;
 }
 
+// Graphics.MSAA accepts 0/1 (off), 2, 4 or 8; anything else rounds down to the
+// nearest supported count so a typo cannot request an exotic sample count.
+int NormalizeEyeMsaaSamples(int samples) {
+    if (samples >= 8) return 8;
+    if (samples >= 4) return 4;
+    if (samples >= 2) return 2;
+    return 0;
+}
+
 void ReadCameraSettings(bool reloaded) {
     const auto& path = g_cameraSettings.configurationPath;
     const float worldScalePercent = std::clamp(
@@ -1272,6 +1283,8 @@ void ReadCameraSettings(bool reloaded) {
     GetPrivateProfileStringW(L"Graphics", L"CloudDraws", L"", cloudShaderText,
                              static_cast<DWORD>(std::size(cloudShaderText)), path.c_str());
     g_cloudSignatures = ParseDrawSignatures(cloudShaderText);
+    const int eyeMsaaSamples = NormalizeEyeMsaaSamples(
+        static_cast<int>(GetPrivateProfileIntW(L"Graphics", L"MSAA", 0, path.c_str())));
     const bool horizonLock = GetPrivateProfileIntW(L"Camera", L"HorizonLock", 1, path.c_str()) != 0;
     const float horizonReleaseStart =
         std::clamp(ReadIniFloat(path, L"HorizonLockReleaseStart", 35.0f), 0.0f, 80.0f);
@@ -1307,6 +1320,7 @@ void ReadCameraSettings(bool reloaded) {
     g_cameraSettings.farClipOverride.store(farClipOverride, std::memory_order_relaxed);
     g_cameraSettings.farClip.store(farClip, std::memory_order_relaxed);
     g_cameraSettings.disableClouds.store(disableClouds, std::memory_order_relaxed);
+    g_cameraSettings.eyeMsaaSamples.store(eyeMsaaSamples, std::memory_order_relaxed);
     g_cameraSettings.horizonLock.store(horizonLock, std::memory_order_relaxed);
     g_cameraSettings.horizonLockReleaseStart.store(horizonReleaseStart, std::memory_order_relaxed);
     g_cameraSettings.horizonLockReleaseEnd.store(horizonReleaseEnd, std::memory_order_relaxed);
@@ -1332,6 +1346,7 @@ void ReadCameraSettings(bool reloaded) {
         " metres, far clip=" + (farClipOverride ? std::to_string(farClip) + " metres" : std::string("game default")) +
         ", clouds disabled=" + std::to_string(disableClouds) +
         " (" + std::to_string(g_cloudSignatures.size()) + " marked cloud draw types)" +
+        ", eye MSAA=" + (eyeMsaaSamples > 1 ? std::to_string(eyeMsaaSamples) + "x" : std::string("off")) +
         ", horizon lock=" + std::to_string(horizonLock) +
         ", adaptive release=" + std::to_string(horizonReleaseStart) + "-" +
         std::to_string(horizonReleaseEnd) + " degrees, mirror eye to desktop=" +
@@ -1430,6 +1445,8 @@ bool SaveSettingsOverlayConfiguration() {
               g_cameraSettings.disableClouds.load(std::memory_order_relaxed));
     succeeded = WriteOverlayIniValue(L"Graphics", L"CloudDraws",
                                      DrawSignatureListText(g_cloudSignatures)) && succeeded;
+    succeeded = WriteOverlayIniValue(L"Graphics", L"MSAA", std::to_wstring(
+        g_cameraSettings.eyeMsaaSamples.load(std::memory_order_relaxed))) && succeeded;
     writeBool(L"Camera", L"HorizonLock",
               g_cameraSettings.horizonLock.load(std::memory_order_relaxed));
     writeFloat(L"Camera", L"HorizonLockReleaseStart",
@@ -1730,6 +1747,23 @@ void BuildSettingsOverlay() {
                     g_cloudSignatures.clear();
                     QueueSettingsOverlaySave();
                 }
+                ImGui::Spacing();
+                {
+                    static constexpr int kMsaaChoices[] = {0, 2, 4, 8};
+                    static constexpr const char* kMsaaLabels[] = {"Off", "2x", "4x", "8x"};
+                    const int current = g_cameraSettings.eyeMsaaSamples.load(std::memory_order_relaxed);
+                    int selected = 0;
+                    for (int index = 0; index < 4; ++index) {
+                        if (kMsaaChoices[index] == current) selected = index;
+                    }
+                    if (ImGui::Combo("Anti-aliasing (MSAA)", &selected, kMsaaLabels, 4)) {
+                        g_cameraSettings.eyeMsaaSamples.store(kMsaaChoices[selected], std::memory_order_relaxed);
+                        QueueSettingsOverlaySave();
+                    }
+                    ImGui::TextWrapped("Smooths shimmering edges in the headset. Keep TrackMania's own "
+                                       "anti-aliasing off: this one is applied by TMFOXR. Uses more video memory. "
+                                       "Not used while TM Vibrant Shaders shades the eyes.");
+                }
                 ImGui::EndTabItem();
             }
             if (BeginSettingsOverlayTab("Performance", 3)) {
@@ -2023,6 +2057,11 @@ struct StereoResources {
         IDirect3DSurface9* right;
         HANDLE rightSharedHandle;
         bool packed;
+        // Optional multisampled packed render target. Stereo draws go here and
+        // are resolved into `left` (the shared, single-sample eye image) before
+        // anything reads it: the desktop mirror and the OpenXR hand-off.
+        IDirect3DSurface9* msaa;
+        bool msaaDirty;
     };
     struct ShaderPositionInfo { IDirect3DVertexShader9* shader; UINT baseRegister; };
     IDirect3DSurface9* leftColor = nullptr;
@@ -2035,6 +2074,12 @@ struct StereoResources {
     HANDLE rightSharedHandle = nullptr;
     IDirect3DSurface9* rightDepth = nullptr;
     bool packedEyesActive = false;
+    // Eye MSAA. eyeMsaaSamples is latched from the settings whenever the private
+    // eye targets are (re)allocated, so color and depth always agree.
+    int eyeMsaaSamples = 0;
+    IDirect3DSurface9* eyeMsaaColor = nullptr; // the active pair's msaa (not an extra reference)
+    IDirect3DSurface9* eyeMsaaDepth = nullptr;
+    size_t activePairIndex = SIZE_MAX;
     IDirect3DTexture9* uiTexture = nullptr;
     IDirect3DSurface9* uiSurface = nullptr;
     HANDLE uiSharedHandle = nullptr;
@@ -2537,6 +2582,37 @@ void RemoveCullingFrustumHook() {
     g_executableModuleBase = 0;
 }
 
+bool g_eyeMsaaDisabledForVibrant = false; // TMVS shaded an MSAA eye: stop using MSAA for the session
+
+// The multisample type for a private eye surface of `format`, or NONE when eye
+// MSAA is off or the adapter cannot multisample that format in a window.
+D3DMULTISAMPLE_TYPE EyeMultisampleType(IDirect3DDevice9* device, D3DFORMAT format, bool depth) {
+    const int samples = g_stereo.eyeMsaaSamples;
+    if (samples < 2 || g_eyeMsaaDisabledForVibrant) return D3DMULTISAMPLE_NONE;
+    const auto type = static_cast<D3DMULTISAMPLE_TYPE>(samples);
+    IDirect3D9* d3d = nullptr;
+    D3DDEVICE_CREATION_PARAMETERS creation{};
+    bool supported = false;
+    if (SUCCEEDED(device->GetDirect3D(&d3d)) && d3d) {
+        if (SUCCEEDED(device->GetCreationParameters(&creation))) {
+            supported = SUCCEEDED(d3d->CheckDeviceMultiSampleType(
+                creation.AdapterOrdinal, creation.DeviceType, format, TRUE, type, nullptr));
+        }
+        d3d->Release();
+    }
+    if (!supported) {
+        static bool unsupportedLogged = false;
+        if (!unsupportedLogged) {
+            unsupportedLogged = true;
+            tmoxr::log::Warn("The graphics adapter does not support " + std::to_string(samples) +
+                "x MSAA for the eye " + (depth ? "depth" : "color") + " format " +
+                std::to_string(static_cast<int>(format)) + "; rendering the headset image without MSAA.");
+        }
+        return D3DMULTISAMPLE_NONE;
+    }
+    return type;
+}
+
 void ReleasePrivateEyeTargets() {
     tmoxr::VrBridge::Instance().SetLeftEyeSurface(nullptr);
     tmoxr::VrBridge::Instance().SetRightEyeSurface(nullptr);
@@ -2546,8 +2622,13 @@ void ReleasePrivateEyeTargets() {
         if (pair.leftTexture) pair.leftTexture->Release();
         if (pair.right) pair.right->Release();
         if (pair.rightTexture) pair.rightTexture->Release();
+        if (pair.msaa) pair.msaa->Release();
     }
     g_stereo.colorPairs.clear();
+    g_stereo.eyeMsaaColor = nullptr;
+    g_stereo.activePairIndex = SIZE_MAX;
+    if (g_stereo.eyeMsaaDepth) g_stereo.eyeMsaaDepth->Release();
+    g_stereo.eyeMsaaDepth = nullptr;
     g_stereo.trackedLeftColor = nullptr;
     g_stereo.trackedLeftSharedHandle = nullptr;
     g_stereo.rightColor = nullptr;
@@ -2601,13 +2682,16 @@ void UpdateStereoRenderConfiguration(const tmoxr::RenderConfiguration& configura
 
 bool EnsureStereoEyeColor(IDirect3DDevice9* device) {
     if (!g_stereo.activeColor) return false;
-    for (const auto& pair : g_stereo.colorPairs) {
+    for (size_t index = 0; index < g_stereo.colorPairs.size(); ++index) {
+        const auto& pair = g_stereo.colorPairs[index];
         if (pair.source == g_stereo.activeColor) {
             g_stereo.trackedLeftColor = pair.left;
             g_stereo.trackedLeftSharedHandle = pair.leftSharedHandle;
             g_stereo.rightColor = pair.right;
             g_stereo.rightSharedHandle = pair.rightSharedHandle;
             g_stereo.packedEyesActive = pair.packed;
+            g_stereo.eyeMsaaColor = pair.msaa;
+            g_stereo.activePairIndex = index;
             return true;
         }
     }
@@ -2690,9 +2774,27 @@ bool EnsureStereoEyeColor(IDirect3DDevice9* device) {
         right = left;
         right->AddRef();
     }
+    IDirect3DSurface9* msaa = nullptr;
+    const D3DMULTISAMPLE_TYPE msaaType = EyeMultisampleType(device, color.Format, false);
+    if (msaaType != D3DMULTISAMPLE_NONE) {
+        const HRESULT msaaResult = device->CreateRenderTarget(packedWidth, g_stereo.renderHeight,
+            color.Format, msaaType, 0, FALSE, &msaa, nullptr);
+        if (FAILED(msaaResult)) {
+            msaa = nullptr;
+            tmoxr::log::Warn("Could not allocate the " + std::to_string(g_stereo.eyeMsaaSamples) +
+                "x MSAA eye color target (out of video memory?); this scene target renders without MSAA. HRESULT=" +
+                std::to_string(static_cast<long>(msaaResult)));
+        } else {
+            tmoxr::log::Info("Allocated " + std::to_string(g_stereo.eyeMsaaSamples) +
+                "x MSAA packed eye color target: " + std::to_string(packedWidth) + "x" +
+                std::to_string(g_stereo.renderHeight) + ".");
+        }
+    }
     g_stereo.activeColor->AddRef();
     g_stereo.colorPairs.push_back({g_stereo.activeColor, leftTexture, left, leftSharedHandle,
-        rightTexture, right, rightSharedHandle, true});
+        rightTexture, right, rightSharedHandle, true, msaa, false});
+    g_stereo.eyeMsaaColor = msaa;
+    g_stereo.activePairIndex = g_stereo.colorPairs.size() - 1;
     g_stereo.trackedLeftColor = left;
     g_stereo.trackedLeftSharedHandle = leftSharedHandle;
     g_stereo.rightColor = right;
@@ -2711,9 +2813,11 @@ bool EnsureStereoEyeDepth(IDirect3DDevice9* device) {
     if (g_stereo.depthSource) g_stereo.depthSource->Release();
     if (g_stereo.rightDepth) g_stereo.rightDepth->Release();
     if (g_stereo.trackedLeftDepth) g_stereo.trackedLeftDepth->Release();
+    if (g_stereo.eyeMsaaDepth) g_stereo.eyeMsaaDepth->Release();
     g_stereo.depthSource = nullptr;
     g_stereo.rightDepth = nullptr;
     g_stereo.trackedLeftDepth = nullptr;
+    g_stereo.eyeMsaaDepth = nullptr;
     D3DSURFACE_DESC depth{};
     bool depthCreated = false;
     if (SUCCEEDED(g_stereo.activeDepth->GetDesc(&depth))) {
@@ -2731,6 +2835,28 @@ bool EnsureStereoEyeDepth(IDirect3DDevice9* device) {
             depthCreated = SUCCEEDED(device->CreateDepthStencilSurface(
                 g_stereo.renderWidth * 2u, g_stereo.renderHeight, depth.Format, D3DMULTISAMPLE_NONE, 0, TRUE,
                 &g_stereo.trackedLeftDepth, nullptr));
+        }
+        // The MSAA depth is only ever bound as a depth buffer, never read. A readable INTZ
+        // depth cannot be multisampled, so use the equivalent D24S8 layout instead: TM Vibrant
+        // Shaders installs INTZ even when it does not shade the eyes, and if it does shade
+        // them, VibrantSceneBegin turns eye MSAA off and the INTZ eye depth takes over.
+        const D3DFORMAT msaaDepthFormat =
+            depth.Format == static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z')) ? D3DFMT_D24S8 : depth.Format;
+        const D3DMULTISAMPLE_TYPE msaaType =
+            depthCreated ? EyeMultisampleType(device, msaaDepthFormat, true) : D3DMULTISAMPLE_NONE;
+        if (msaaType != D3DMULTISAMPLE_NONE) {
+            const HRESULT msaaResult = device->CreateDepthStencilSurface(
+                g_stereo.renderWidth * 2u, g_stereo.renderHeight, msaaDepthFormat, msaaType, 0, TRUE,
+                &g_stereo.eyeMsaaDepth, nullptr);
+            if (FAILED(msaaResult)) {
+                g_stereo.eyeMsaaDepth = nullptr;
+                tmoxr::log::Warn("Could not allocate the MSAA eye depth surface; rendering without MSAA. HRESULT=" +
+                    std::to_string(static_cast<long>(msaaResult)));
+            } else {
+                tmoxr::log::Info("Allocated " + std::to_string(g_stereo.eyeMsaaSamples) +
+                    "x MSAA packed eye depth surface (format " +
+                    std::to_string(static_cast<int>(msaaDepthFormat)) + ").");
+            }
         }
     }
     if (!depthCreated) {
@@ -2751,8 +2877,72 @@ bool EnsureStereoEyeDepth(IDirect3DDevice9* device) {
     return true;
 }
 
+// Eye MSAA is used for the active scene target when its pair has a multisampled
+// color target and a matching multisampled depth surface exists. Both eyes share
+// one packed target, so the separate-eye layout never uses it.
+bool EyeMsaaActive() {
+    return g_stereo.eyeMsaaColor && g_stereo.eyeMsaaDepth && g_stereo.packedEyesActive &&
+        !g_eyeMsaaDisabledForVibrant;
+}
+
+IDirect3DSurface9* EyeRenderColor(bool rightEye) {
+    if (EyeMsaaActive()) return g_stereo.eyeMsaaColor;
+    return rightEye ? g_stereo.rightColor : g_stereo.trackedLeftColor;
+}
+
+IDirect3DSurface9* EyeRenderDepth(bool rightEye) {
+    if (EyeMsaaActive()) return g_stereo.eyeMsaaDepth;
+    return rightEye ? g_stereo.rightDepth : g_stereo.trackedLeftDepth;
+}
+
+void MarkEyeMsaaDirty() {
+    if (EyeMsaaActive() && g_stereo.activePairIndex < g_stereo.colorPairs.size()) {
+        g_stereo.colorPairs[g_stereo.activePairIndex].msaaDirty = true;
+    }
+}
+
+// Copies a pair's multisampled eyes into its single-sample shared eye image.
+// The caller must be outside a D3D9 scene (as for the desktop-mirror copy).
+void ResolveEyeMsaaPair(IDirect3DDevice9* device, StereoResources::ColorPair& pair) {
+    if (!pair.msaa || !pair.msaaDirty || !pair.left) return;
+    pair.msaaDirty = false;
+    // Once MSAA is given up, `left` is drawn directly: stale samples must not overwrite it.
+    if (g_eyeMsaaDisabledForVibrant) return;
+    const HRESULT result = device->StretchRect(pair.msaa, nullptr, pair.left, nullptr, D3DTEXF_NONE);
+    if (FAILED(result)) {
+        static bool resolveFailureLogged = false;
+        if (!resolveFailureLogged) {
+            resolveFailureLogged = true;
+            tmoxr::log::Error("Could not resolve the MSAA eye image; set Graphics.MSAA=0 and attach the log. HRESULT=" +
+                std::to_string(static_cast<long>(result)));
+        }
+    } else {
+        static bool firstResolveLogged = false;
+        if (!firstResolveLogged) {
+            firstResolveLogged = true;
+            tmoxr::log::Info("Eye MSAA is active: resolved the first " + std::to_string(g_stereo.eyeMsaaSamples) +
+                "x multisampled eye image.");
+        }
+    }
+}
+
+// Resolves every pair with pending MSAA draws, splitting an open scene if needed.
+void ResolveAllEyeMsaa(IDirect3DDevice9* device) {
+    bool pending = false;
+    for (const auto& pair : g_stereo.colorPairs) pending = pending || (pair.msaa && pair.msaaDirty);
+    if (!pending) return;
+    const bool resumeScene = g_stereo.sceneActive;
+    if (resumeScene) {
+        if (FAILED(g_originalEndScene(device))) return;
+        g_stereo.sceneActive = false;
+    }
+    for (auto& pair : g_stereo.colorPairs) ResolveEyeMsaaPair(device, pair);
+    if (resumeScene) g_stereo.sceneActive = SUCCEEDED(g_originalBeginScene(device));
+}
+
 bool CreateStereoResources(IDirect3DDevice9* device) {
     ReleaseStereoResources();
+    g_stereo.eyeMsaaSamples = g_cameraSettings.eyeMsaaSamples.load(std::memory_order_relaxed);
     if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &g_stereo.leftColor)) ||
         FAILED(device->GetDepthStencilSurface(&g_stereo.leftDepth))) {
         tmoxr::log::Warn("Native stereo unavailable: TrackMania did not expose a color/depth backbuffer pair.");
@@ -2848,7 +3038,7 @@ void FlushDesktopEyeMirror(IDirect3DDevice9* device) {
     RestoreDeferredShaderEyeState(device);
     RestoreGameTarget(device);
     if (!g_stereo.desktopMirrorDirty) return;
-    for (const auto& pair : g_stereo.colorPairs) {
+    for (auto& pair : g_stereo.colorPairs) {
         if (pair.source != g_stereo.activeColor || !pair.left) continue;
         const bool resumeScene = g_stereo.sceneActive;
         if (resumeScene) {
@@ -2863,6 +3053,8 @@ void FlushDesktopEyeMirror(IDirect3DDevice9* device) {
             }
             g_stereo.sceneActive = false;
         }
+        // A multisampled surface cannot be stretched: resolve into the eye image first.
+        ResolveEyeMsaaPair(device, pair);
         RECT leftEyeRect{
             0, 0, static_cast<LONG>(g_stereo.renderWidth),
             static_cast<LONG>(g_stereo.renderHeight)};
@@ -3517,8 +3709,9 @@ void BeginTrackedEye(IDirect3DDevice9* device, bool rightEye, bool applyFixedFun
     // The two private eye targets always have matching dimensions and formats,
     // so they can switch directly. Only detach the depth buffer when entering
     // stereo replay from TrackMania's potentially incompatible game target.
-    IDirect3DSurface9* color = rightEye ? g_stereo.rightColor : g_stereo.trackedLeftColor;
-    IDirect3DSurface9* depth = rightEye ? g_stereo.rightDepth : g_stereo.trackedLeftDepth;
+    IDirect3DSurface9* color = EyeRenderColor(rightEye);
+    IDirect3DSurface9* depth = EyeRenderDepth(rightEye);
+    MarkEyeMsaaDirty();
     if (!g_stereo.trackedEyeTargetBound) {
         g_originalSetDepthStencilSurface(device, nullptr);
         const HRESULT colorResult = g_originalSetRenderTarget(device, 0, color);
@@ -3941,6 +4134,15 @@ struct VibrantSceneSave {
 
 void __cdecl VibrantSceneBegin(IDirect3DDevice9* device) {
     RestoreDeferredShaderEyeState(device); // the game's vertex shader constants back before TMVS draws
+    if (EyeMsaaActive()) {
+        // TMVS shades the bound eye target and reads it as a texture, which a
+        // multisampled surface cannot be. Its effects normally switch the game to
+        // an INTZ depth (which already turns eye MSAA off); if not, give up MSAA
+        // for the session. This frame may look wrong; the next ones render plainly.
+        ResolveAllEyeMsaa(device); // keep what was drawn so far
+        g_eyeMsaaDisabledForVibrant = true;
+        tmoxr::log::Warn("TM Vibrant Shaders is shading an MSAA eye image; eye MSAA is turned off for this session.");
+    }
     g_vibrantSceneSave.color = g_stereo.activeColor;
     g_vibrantSceneSave.depth = g_stereo.activeDepth;
     g_vibrantSceneSave.valid = true;
@@ -4179,6 +4381,7 @@ HRESULT STDMETHODCALLTYPE PresentHook(IDirect3DDevice9* device, const RECT* sour
     RenderSettingsOverlay(device, cursorWindow);
     RenderVibrantShadersOverlay(device);
     if (!g_settingsOverlayOpen) CaptureMouseCursor(device, cursorWindow);
+    ResolveAllEyeMsaa(device);
     tmoxr::VrBridge::Instance().SetLeftEyeSurface(
         g_stereo.trackedLeftColor, g_stereo.trackedLeftSharedHandle, 0);
     tmoxr::VrBridge::Instance().SetRightEyeSurface(
@@ -4334,6 +4537,16 @@ HRESULT STDMETHODCALLTYPE PresentHook(IDirect3DDevice9* device, const RECT* sour
     g_stereo.perspectivePassSeen = false;
     g_stereo.uiDrawsThisFrame = 0;
     g_stereo.uiOverlayClearedThisFrame = false;
+    // A changed Graphics.MSAA takes effect between frames: drop the private eye
+    // targets (as for a headset resolution change) so they are reallocated.
+    const int wantedMsaa = g_cameraSettings.eyeMsaaSamples.load(std::memory_order_relaxed);
+    if (g_stereo.ready && wantedMsaa != g_stereo.eyeMsaaSamples) {
+        tmoxr::log::Info("Eye MSAA changed to " +
+            (wantedMsaa > 1 ? std::to_string(wantedMsaa) + "x" : std::string("off")) +
+            "; reallocating the private eye targets.");
+        ReleasePrivateEyeTargets();
+        g_stereo.eyeMsaaSamples = wantedMsaa;
+    }
     return result;
 }
 
@@ -4726,8 +4939,9 @@ HRESULT STDMETHODCALLTYPE ClearHook(IDirect3DDevice9* device, DWORD count, const
         (!g_stereo.perspectivePassSeen || g_stereo.perspective)) {
         if (g_stereo.packedEyesActive) {
             g_originalSetDepthStencilSurface(device, nullptr);
-            g_originalSetRenderTarget(device, 0, g_stereo.trackedLeftColor);
-            g_originalSetDepthStencilSurface(device, g_stereo.trackedLeftDepth);
+            g_originalSetRenderTarget(device, 0, EyeRenderColor(false));
+            g_originalSetDepthStencilSurface(device, EyeRenderDepth(false));
+            MarkEyeMsaaDirty();
             g_originalClear(device, count, rects, flags, color, z, stencil);
         } else {
             for (bool rightEye : {false, true}) {
