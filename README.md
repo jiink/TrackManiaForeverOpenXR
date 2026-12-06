@@ -87,7 +87,7 @@ Note that after installing this, you have to actually equip the HD skins in the 
 
 ### In-VR settings
 
-By default, press F10 while in-game to open the VR settings menu.
+By default, press press X on the left VR controller or F10 on the keyboard while in-game to open the VR settings menu.
 
 ### Note on computing shadows
 

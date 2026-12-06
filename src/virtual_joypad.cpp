@@ -40,6 +40,8 @@ std::mutex g_controllerMutex;
 ControllerState g_controllerState;
 std::atomic<bool> g_controllerRace{false};
 std::atomic<bool> g_controllersEnabled{true};
+std::atomic<bool> g_controllerMenuCaptured{false};
+bool g_lastPublishedCaptured = false;
 std::atomic<int> g_controllerCameraSelection{0};
 // Buttons held across a race/menu switch stay ignored until released, so the
 // A that started a race does not also respawn, and so on.
@@ -852,9 +854,18 @@ void PublishControllerState(const ControllerState& incoming) {
         std::lock_guard lock(g_controllerMutex);
         if (!g_controllersEnabled.load(std::memory_order_relaxed)) state = {};
         state.race = g_controllerRace.load(std::memory_order_relaxed);
-        if (state.race != g_lastPublishedRace) {
+        const bool captured = g_controllerMenuCaptured.load(std::memory_order_relaxed);
+        if (state.race != g_lastPublishedRace || captured != g_lastPublishedCaptured) {
             g_lastPublishedRace = state.race;
+            g_lastPublishedCaptured = captured;
             g_latchedButtons = state.buttons;
+        }
+        if (captured) {
+            // The settings panel reads the unlatched state; the game sees none.
+            g_controllerState = state;
+            g_controllerState.race = false;
+            g_controllerKeys.ReleaseAll();
+            return;
         }
         g_latchedButtons &= state.buttons;
         state.buttons &= ~g_latchedButtons;
@@ -874,6 +885,10 @@ void SetControllerRaceActive(bool race) {
         log::Info(race ? "VR controllers: race controls active (a challenge is loaded)."
                        : "VR controllers: menu controls active.");
     }
+}
+
+void SetControllerMenuCaptured(bool captured) {
+    g_controllerMenuCaptured.store(captured, std::memory_order_relaxed);
 }
 
 void SetVrControllersEnabled(bool enabled) {

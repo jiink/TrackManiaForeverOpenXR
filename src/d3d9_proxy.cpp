@@ -441,6 +441,17 @@ bool g_renderingSettingsOverlay = false;
 bool g_vibrantAttached = false; // TM Vibrant Shaders accepted the device hand-over
 std::atomic<UINT> g_settingsOverlayToggleKey{VK_F10};
 bool g_settingsOverlayCapturingKey = false;
+// VR controller input for the settings panel (render thread only).
+bool g_settingsOverlayControllerX = false;  // X was down last frame
+bool g_settingsOverlayControllerB = false;  // B was down last frame
+bool g_settingsOverlayControllerLeftTrigger = false;
+bool g_settingsOverlayControllerRightTrigger = false;
+bool g_settingsOverlayStickDirection[4]{};  // left, right, up, down
+// Settings tabs: the one shown last frame, and a tab the triggers selected.
+constexpr int kSettingsOverlayTabCount = 6;
+int g_settingsOverlayTab = 0;
+int g_settingsOverlayTabStep = 0;
+int g_settingsOverlayTabSelect = -1;
 // Draw probe (Diagnostics tab): hide one replayed scene draw by its index in
 // the frame, and log the state of the first draws of one frame, so a draw seen
 // in the headset (such as the cloud layer) can be identified.
@@ -1521,6 +1532,7 @@ void SetSettingsOverlayOpen(bool open) {
         g_settingsOverlayHadCursorClip = false;
     }
     if (g_settingsOverlayInitialized) ImGui::GetIO().MouseDrawCursor = open;
+    tmoxr::SetControllerMenuCaptured(open);
     tmoxr::log::Info(std::string("In-headset settings panel ") +
                      (open ? "opened." : "closed."));
 }
@@ -1533,7 +1545,10 @@ bool InitializeSettingsOverlay(IDirect3DDevice9* device, HWND window) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    // The VR controllers drive the panel as a gamepad (see
+    // FeedSettingsOverlayController). X toggles the panel and is never sent
+    // to ImGui, so it does not open ImGui's window switcher.
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     ImFontConfig fontConfiguration{};
     fontConfiguration.SizePixels = 18.0f;
     io.Fonts->AddFontDefault(&fontConfiguration);
@@ -1571,6 +1586,7 @@ void ShutdownSettingsOverlay() {
     if (g_settingsOverlayHadCursorClip) ClipCursor(&g_settingsOverlayPreviousClip);
     g_settingsOverlayHadCursorClip = false;
     g_settingsOverlayOpen = false;
+    tmoxr::SetControllerMenuCaptured(false);
     g_settingsOverlayCapturingKey = false;
     g_settingsOverlayHintUntil = 0;
     ImGui_ImplDX9_Shutdown();
@@ -1597,8 +1613,22 @@ bool OverlaySlider(const char* label, std::atomic<float>& setting,
     return true;
 }
 
+// A settings tab that the VR controller triggers can also select.
+bool BeginSettingsOverlayTab(const char* label, int index) {
+    const ImGuiTabItemFlags flags =
+        index == g_settingsOverlayTabSelect ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+    if (!ImGui::BeginTabItem(label, nullptr, flags)) return false;
+    g_settingsOverlayTab = index;
+    return true;
+}
+
 void BuildSettingsOverlay() {
     ImGuiIO& io = ImGui::GetIO();
+    if (g_settingsOverlayTabStep != 0) {
+        g_settingsOverlayTabSelect = (g_settingsOverlayTab + g_settingsOverlayTabStep +
+            kSettingsOverlayTabCount) % kSettingsOverlayTabCount;
+        g_settingsOverlayTabStep = 0;
+    }
     const std::string toggleKey = SettingsOverlayKeyDisplayName(
         g_settingsOverlayToggleKey.load(std::memory_order_relaxed));
     const ImVec2 available = ImGui::GetMainViewport()->WorkSize;
@@ -1611,11 +1641,14 @@ void BuildSettingsOverlay() {
     if (ImGui::Begin("TrackMania Forever OpenXR", &remainOpen,
                      ImGuiWindowFlags_NoCollapse)) {
         ImGui::Text("%s or Escape closes this panel", toggleKey.c_str());
+        ImGui::TextWrapped("VR controllers: X opens/closes, either stick moves, A selects (on a slider, "
+                           "A then stick left/right; hold a grip for fine/fast), B goes back, "
+                           "the triggers switch tabs.");
         ImGui::TextWrapped("Changes apply immediately and are saved automatically to Documents\\TrackMania\\TMFOXR.ini.");
         ImGui::Separator();
 
         if (ImGui::BeginTabBar("TMFOXR settings")) {
-            if (ImGui::BeginTabItem("VR")) {
+            if (BeginSettingsOverlayTab("VR", 0)) {
                 OverlaySlider(
                     "World scale", g_cameraSettings.worldScalePercent,
                     0.5f, 100.0f, "%.1f%%",
@@ -1634,7 +1667,7 @@ void BuildSettingsOverlay() {
                     "an OpenXR origin jump and snapped back. Disable this to move farther physically.");
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Camera")) {
+            if (BeginSettingsOverlayTab("Camera", 1)) {
                 OverlayCheckbox("Enable cockpit camera offset", g_cameraSettings.cockpitEnabled);
                 ImGui::SeparatorText("Clipping planes");
                 OverlaySlider("Near clip", g_cameraSettings.cockpitNearClip,
@@ -1687,7 +1720,7 @@ void BuildSettingsOverlay() {
                 OverlaySlider("Forward / back", profile.forward, -2.0f, 2.0f, "%.3f m");
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Graphics")) {
+            if (BeginSettingsOverlayTab("Graphics", 2)) {
                 OverlayCheckbox("Disable clouds", g_cameraSettings.disableClouds);
                 ImGui::Text("Cloud draw types: %zu built in, %zu marked by you",
                             std::size(kBuiltInCloudSignatures), g_cloudSignatures.size());
@@ -1699,7 +1732,7 @@ void BuildSettingsOverlay() {
                 }
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Performance")) {
+            if (BeginSettingsOverlayTab("Performance", 3)) {
                 OverlayCheckbox("Mirror one eye to the desktop", g_cameraSettings.mirrorEyeToDesktop);
                 OverlayCheckbox("Enable headset-aligned frustum culling fix", g_cameraSettings.frustumCullingFix);
                 ImGui::Spacing();
@@ -1707,7 +1740,7 @@ void BuildSettingsOverlay() {
                 ImGui::TextWrapped("D3D9On12 is selected before the graphics device is created, so this change takes effect after restarting the game.");
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Diagnostics")) {
+            if (BeginSettingsOverlayTab("Diagnostics", 4)) {
                 if (OverlayCheckbox("Verbose diagnostic logging", g_cameraSettings.verboseDiagnostics)) {
                     tmoxr::VrBridge::Instance().SetVerboseDiagnostics(
                         g_cameraSettings.verboseDiagnostics.load(std::memory_order_relaxed));
@@ -1765,7 +1798,7 @@ void BuildSettingsOverlay() {
                                    "The log button writes every draw's render state to the log. Not saved.");
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Interface")) {
+            if (BeginSettingsOverlayTab("Interface", 5)) {
                 ImGui::Text("Settings toggle key: %s", toggleKey.c_str());
                 if (g_settingsOverlayCapturingKey) {
                     ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.25f, 1.0f),
@@ -1777,6 +1810,7 @@ void BuildSettingsOverlay() {
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();
+            g_settingsOverlayTabSelect = -1;
         }
         ImGui::Separator();
         if (ImGui::Button("Reset all settings to defaults...")) {
@@ -1840,7 +1874,7 @@ void BuildSettingsOverlayHint() {
                      ImGuiWindowFlags_NoSavedSettings)) {
         const std::string toggleKey = SettingsOverlayKeyDisplayName(
             g_settingsOverlayToggleKey.load(std::memory_order_relaxed));
-        ImGui::Text("Press %s to open VR settings", toggleKey.c_str());
+        ImGui::Text("Press %s or X on the left controller to open VR settings", toggleKey.c_str());
     }
     ImGui::End();
     ImGui::PopStyleVar();
@@ -3747,10 +3781,74 @@ void CaptureMouseCursor(IDirect3DDevice9* device, HWND window) {
     if (beginTemporaryScene) g_originalEndScene(device);
 }
 
+// X on the left VR controller toggles the panel. While it is open, B closes
+// it when there is nothing (a slider, a popup, key capture) to back out of.
+// Runs before ImGui::NewFrame, so the queries see the last frame's state.
+void HandleSettingsOverlayControllerButtons(const tmoxr::ControllerState& controller) {
+    const bool x = controller.connected && controller.Pressed(tmoxr::kButtonX);
+    const bool b = controller.connected && controller.Pressed(tmoxr::kButtonB);
+    const bool xPressed = x && !g_settingsOverlayControllerX;
+    const bool bPressed = b && !g_settingsOverlayControllerB;
+    g_settingsOverlayControllerX = x;
+    g_settingsOverlayControllerB = b;
+    if (xPressed && GameHasKeyboardFocus()) {
+        SetSettingsOverlayOpen(!g_settingsOverlayOpen);
+        return;
+    }
+    if (!g_settingsOverlayOpen || !bPressed) return;
+    if (g_settingsOverlayCapturingKey) {
+        g_settingsOverlayCapturingKey = false;
+    } else if (!ImGui::IsAnyItemActive() &&
+               !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+        SetSettingsOverlayOpen(false);
+    }
+}
+
+// Feeds the VR controllers to ImGui as a gamepad, after the Win32 backend's
+// own (XInput) gamepad update: either stick is the D-pad, A activates, B
+// cancels, the grips are the slow/fast slider tweak buttons, and the triggers
+// step through the tabs.
+void FeedSettingsOverlayController(const tmoxr::ControllerState& controller) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    const bool connected = controller.connected;
+    const auto button = [&](tmoxr::ControllerButton id) {
+        return connected && controller.Pressed(id);
+    };
+    const auto stick = [&](int axis, float sign) {
+        const float value = sign * (std::abs(controller.leftStick[axis]) >= std::abs(controller.rightStick[axis])
+            ? controller.leftStick[axis] : controller.rightStick[axis]);
+        return connected ? value : 0.0f;
+    };
+    const float deflection[4] = {stick(0, -1.0f), stick(0, 1.0f), stick(1, 1.0f), stick(1, -1.0f)};
+    const ImGuiKey dpad[4] = {ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight,
+                              ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadDpadDown};
+    for (int direction = 0; direction < 4; ++direction) {
+        bool& down = g_settingsOverlayStickDirection[direction];
+        down = deflection[direction] >= (down ? 0.35f : 0.5f);
+        io.AddKeyEvent(dpad[direction], down);
+    }
+    io.AddKeyEvent(ImGuiKey_GamepadFaceDown, button(tmoxr::kButtonA));
+    io.AddKeyEvent(ImGuiKey_GamepadFaceRight, button(tmoxr::kButtonB));
+    io.AddKeyEvent(ImGuiKey_GamepadL1, button(tmoxr::kLeftGrip));
+    io.AddKeyEvent(ImGuiKey_GamepadR1, button(tmoxr::kRightGrip));
+
+    const bool leftTrigger = button(tmoxr::kLeftTrigger);
+    const bool rightTrigger = button(tmoxr::kRightTrigger);
+    if (!ImGui::IsAnyItemActive()) {
+        if (leftTrigger && !g_settingsOverlayControllerLeftTrigger) --g_settingsOverlayTabStep;
+        if (rightTrigger && !g_settingsOverlayControllerRightTrigger) ++g_settingsOverlayTabStep;
+    }
+    g_settingsOverlayControllerLeftTrigger = leftTrigger;
+    g_settingsOverlayControllerRightTrigger = rightTrigger;
+}
+
 void RenderSettingsOverlay(IDirect3DDevice9* device, HWND window) {
     if (!device || !window || !g_stereo.ready ||
         !g_stereo.uiSurface || !g_stereo.primaryWidth || !g_stereo.primaryHeight) return;
     if (!InitializeSettingsOverlay(device, window)) return;
+    const tmoxr::ControllerState controller = tmoxr::GetControllerState();
+    HandleSettingsOverlayControllerButtons(controller);
     const bool showHint = !g_settingsOverlayOpen &&
         GetTickCount64() < g_settingsOverlayHintUntil;
     if (!g_settingsOverlayOpen && !showHint) return;
@@ -3760,6 +3858,7 @@ void RenderSettingsOverlay(IDirect3DDevice9* device, HWND window) {
     if (g_settingsOverlayOpen) ClipCursor(nullptr);
     ImGui_ImplDX9_NewFrame();
     ImGui_ImplWin32_NewFrame();
+    if (g_settingsOverlayOpen) FeedSettingsOverlayController(controller);
     ImGui::NewFrame();
     if (g_settingsOverlayOpen) BuildSettingsOverlay();
     else BuildSettingsOverlayHint();

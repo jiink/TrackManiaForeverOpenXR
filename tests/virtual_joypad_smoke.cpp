@@ -190,6 +190,24 @@ int main() {
     Expect(TakeKeys().empty() && joy.lX == 0, "Enabled=0 ignores the controllers");
     tmoxr::SetVrControllersEnabled(true);
 
+    // Settings panel open: the game gets nothing, the panel sees the buttons.
+    tmoxr::PublishControllerState(Controllers(0));
+    TakeKeys();
+    tmoxr::SetControllerMenuCaptured(true);
+    tmoxr::PublishControllerState(Controllers(Bit(tmoxr::kButtonA) | Bit(tmoxr::kRightTrigger), 0.5f));
+    pad->GetDeviceState(sizeof(joy), &joy);
+    Expect(TakeKeys().empty() && joy.lX == 0 &&
+               tmoxr::GetControllerState().Pressed(tmoxr::kButtonA),
+           "panel open: no game input, the panel still reads A");
+    // Closing with A held: A stays ignored by the game until released.
+    tmoxr::SetControllerMenuCaptured(false);
+    tmoxr::PublishControllerState(Controllers(Bit(tmoxr::kButtonA)));
+    tmoxr::PublishControllerState(Controllers(0));
+    tmoxr::PublishControllerState(Controllers(Bit(tmoxr::kButtonA)));
+    Expect(TakeKeys() == std::vector<int>{VK_RETURN}, "panel closed: a held A is ignored until released");
+    tmoxr::PublishControllerState(Controllers(0));
+    TakeKeys();
+
     pad->Unacquire();
     pad->Release();
     input->Release();
