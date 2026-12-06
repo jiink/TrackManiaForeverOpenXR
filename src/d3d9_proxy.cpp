@@ -441,6 +441,101 @@ bool g_renderingSettingsOverlay = false;
 bool g_vibrantAttached = false; // TM Vibrant Shaders accepted the device hand-over
 std::atomic<UINT> g_settingsOverlayToggleKey{VK_F10};
 bool g_settingsOverlayCapturingKey = false;
+// Draw probe (Diagnostics tab): hide one replayed scene draw by its index in
+// the frame, and log the state of the first draws of one frame, so a draw seen
+// in the headset (such as the cloud layer) can be identified.
+constexpr int kDrawProbeLogLimit = 5000;
+std::atomic<int> g_drawProbeHide{-1};
+std::atomic<bool> g_drawProbeLogRequested{false};
+bool g_drawProbeLoggingFrame = false;
+uint32_t g_drawProbeIndex = 0;
+uint32_t g_drawProbeLastFrameCount = 0;
+// A session-independent fingerprint of a draw: shader bytecode hashes plus the
+// first texture's shape and the blend mode. TrackMania's clouds are ordinary
+// alpha-blended meshes with their own shaders, so they are matched this way.
+struct DrawSignature {
+    uint32_t vertexShaderHash = 0;
+    uint32_t pixelShaderHash = 0;
+    UINT width = 0;
+    UINT height = 0;
+    DWORD format = 0;
+    DWORD sourceBlend = 0;
+    DWORD destinationBlend = 0;
+    bool operator==(const DrawSignature& other) const {
+        return vertexShaderHash == other.vertexShaderHash &&
+            pixelShaderHash == other.pixelShaderHash && width == other.width &&
+            height == other.height && format == other.format &&
+            sourceBlend == other.sourceBlend && destinationBlend == other.destinationBlend;
+    }
+};
+// Cloud draw types found with the draw probe, always applied. The ini's
+// Graphics.CloudDraws adds more (for example, other environments).
+constexpr DrawSignature kBuiltInCloudSignatures[] = {
+    // Stadium: cloud meshes, 1024x1024 DXT5, SRCALPHA/INVSRCALPHA.
+    {0x10E8919Du, 0x53DF61F3u, 1024, 1024, 894720068u, D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA},
+};
+std::vector<DrawSignature> g_cloudSignatures;
+
+bool IsKnownCloudSignature(const DrawSignature& signature) {
+    return std::find(std::begin(kBuiltInCloudSignatures), std::end(kBuiltInCloudSignatures),
+                     signature) != std::end(kBuiltInCloudSignatures) ||
+        std::find(g_cloudSignatures.begin(), g_cloudSignatures.end(), signature) !=
+            g_cloudSignatures.end();
+}
+DrawSignature g_drawProbeHiddenSignature{};
+bool g_drawProbeHiddenSignatureValid = false;
+
+std::wstring DrawSignatureText(const DrawSignature& signature) {
+    wchar_t text[96]{};
+    swprintf_s(text, L"%08X-%08X-%ux%u-%u-%u-%u", signature.vertexShaderHash,
+               signature.pixelShaderHash, signature.width, signature.height,
+               static_cast<unsigned>(signature.format),
+               static_cast<unsigned>(signature.sourceBlend),
+               static_cast<unsigned>(signature.destinationBlend));
+    return text;
+}
+
+std::vector<DrawSignature> ParseDrawSignatures(const std::wstring& text) {
+    std::vector<DrawSignature> result;
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find(L',', start);
+        if (end == std::wstring::npos) end = text.size();
+        const std::wstring item = text.substr(start, end - start);
+        DrawSignature signature{};
+        unsigned format = 0, sourceBlend = 0, destinationBlend = 0;
+        if (swscanf_s(item.c_str(), L" %8X-%8X-%ux%u-%u-%u-%u", &signature.vertexShaderHash,
+                      &signature.pixelShaderHash, &signature.width, &signature.height,
+                      &format, &sourceBlend, &destinationBlend) == 7) {
+            signature.format = format;
+            signature.sourceBlend = sourceBlend;
+            signature.destinationBlend = destinationBlend;
+            result.push_back(signature);
+        }
+        start = end + 1;
+    }
+    return result;
+}
+
+std::wstring DrawSignatureListText(const std::vector<DrawSignature>& signatures) {
+    std::wstring text;
+    for (const auto& signature : signatures) {
+        if (!text.empty()) text += L",";
+        text += DrawSignatureText(signature);
+    }
+    return text;
+}
+
+std::string NarrowAscii(const std::wstring& text) {
+    std::string result;
+    result.reserve(text.size());
+    for (const wchar_t character : text) result.push_back(static_cast<char>(character));
+    return result;
+}
+
+// Indices of far-plane-locked (sky) draws, for this frame and the last one.
+std::vector<uint32_t> g_drawProbeFarLocked;
+std::vector<uint32_t> g_drawProbeLastFarLocked;
 ULONGLONG g_settingsOverlayHintUntil = 0;
 std::string g_settingsOverlayStatus;
 ULONGLONG g_settingsOverlayStatusUntil = 0;
@@ -702,6 +797,7 @@ struct CameraSettings {
     std::atomic<float> cockpitNearClip{0.05f};
     std::atomic<bool> farClipOverride{false};
     std::atomic<float> farClip{5000.0f};
+    std::atomic<bool> disableClouds{false};
     std::atomic<bool> horizonLock{true};
     std::atomic<float> horizonLockReleaseStart{35.0f};
     std::atomic<float> horizonLockReleaseEnd{70.0f};
@@ -1159,6 +1255,12 @@ void ReadCameraSettings(bool reloaded) {
     const bool farClipOverride =
         GetPrivateProfileIntW(L"Camera", L"FarClipOverride", 0, path.c_str()) != 0;
     const float farClip = std::clamp(ReadIniFloat(path, L"FarClip", 5000.0f), 50.0f, 50000.0f);
+    const bool disableClouds =
+        GetPrivateProfileIntW(L"Graphics", L"DisableClouds", 0, path.c_str()) != 0;
+    wchar_t cloudShaderText[2048]{};
+    GetPrivateProfileStringW(L"Graphics", L"CloudDraws", L"", cloudShaderText,
+                             static_cast<DWORD>(std::size(cloudShaderText)), path.c_str());
+    g_cloudSignatures = ParseDrawSignatures(cloudShaderText);
     const bool horizonLock = GetPrivateProfileIntW(L"Camera", L"HorizonLock", 1, path.c_str()) != 0;
     const float horizonReleaseStart =
         std::clamp(ReadIniFloat(path, L"HorizonLockReleaseStart", 35.0f), 0.0f, 80.0f);
@@ -1193,6 +1295,7 @@ void ReadCameraSettings(bool reloaded) {
     g_cameraSettings.cockpitNearClip.store(nearClip, std::memory_order_relaxed);
     g_cameraSettings.farClipOverride.store(farClipOverride, std::memory_order_relaxed);
     g_cameraSettings.farClip.store(farClip, std::memory_order_relaxed);
+    g_cameraSettings.disableClouds.store(disableClouds, std::memory_order_relaxed);
     g_cameraSettings.horizonLock.store(horizonLock, std::memory_order_relaxed);
     g_cameraSettings.horizonLockReleaseStart.store(horizonReleaseStart, std::memory_order_relaxed);
     g_cameraSettings.horizonLockReleaseEnd.store(horizonReleaseEnd, std::memory_order_relaxed);
@@ -1216,6 +1319,8 @@ void ReadCameraSettings(bool reloaded) {
         std::to_string(activeOffset.forward.load(std::memory_order_relaxed)) +
         ") metres, near clip=" + std::to_string(nearClip) +
         " metres, far clip=" + (farClipOverride ? std::to_string(farClip) + " metres" : std::string("game default")) +
+        ", clouds disabled=" + std::to_string(disableClouds) +
+        " (" + std::to_string(g_cloudSignatures.size()) + " marked cloud draw types)" +
         ", horizon lock=" + std::to_string(horizonLock) +
         ", adaptive release=" + std::to_string(horizonReleaseStart) + "-" +
         std::to_string(horizonReleaseEnd) + " degrees, mirror eye to desktop=" +
@@ -1310,6 +1415,10 @@ bool SaveSettingsOverlayConfiguration() {
               g_cameraSettings.farClipOverride.load(std::memory_order_relaxed));
     writeFloat(L"Camera", L"FarClip",
                g_cameraSettings.farClip.load(std::memory_order_relaxed));
+    writeBool(L"Graphics", L"DisableClouds",
+              g_cameraSettings.disableClouds.load(std::memory_order_relaxed));
+    succeeded = WriteOverlayIniValue(L"Graphics", L"CloudDraws",
+                                     DrawSignatureListText(g_cloudSignatures)) && succeeded;
     writeBool(L"Camera", L"HorizonLock",
               g_cameraSettings.horizonLock.load(std::memory_order_relaxed));
     writeFloat(L"Camera", L"HorizonLockReleaseStart",
@@ -1578,6 +1687,18 @@ void BuildSettingsOverlay() {
                 OverlaySlider("Forward / back", profile.forward, -2.0f, 2.0f, "%.3f m");
                 ImGui::EndTabItem();
             }
+            if (ImGui::BeginTabItem("Graphics")) {
+                OverlayCheckbox("Disable clouds", g_cameraSettings.disableClouds);
+                ImGui::Text("Cloud draw types: %zu built in, %zu marked by you",
+                            std::size(kBuiltInCloudSignatures), g_cloudSignatures.size());
+                ImGui::TextWrapped("Skips the draws marked as clouds. To mark one, use the draw probe on "
+                                   "the Diagnostics tab: hide a cloud, then press \"Mark hidden draw as cloud\".");
+                if (!g_cloudSignatures.empty() && ImGui::Button("Forget the cloud draw types you marked")) {
+                    g_cloudSignatures.clear();
+                    QueueSettingsOverlaySave();
+                }
+                ImGui::EndTabItem();
+            }
             if (ImGui::BeginTabItem("Performance")) {
                 OverlayCheckbox("Mirror one eye to the desktop", g_cameraSettings.mirrorEyeToDesktop);
                 OverlayCheckbox("Enable headset-aligned frustum culling fix", g_cameraSettings.frustumCullingFix);
@@ -1592,6 +1713,56 @@ void BuildSettingsOverlay() {
                         g_cameraSettings.verboseDiagnostics.load(std::memory_order_relaxed));
                 }
                 ImGui::TextWrapped("The current session log is Documents\\TrackMania\\TMFOXR.log.");
+                ImGui::SeparatorText("Draw probe");
+                int hide = g_drawProbeHide.load(std::memory_order_relaxed);
+                const int hideMax = std::max(0, static_cast<int>(g_drawProbeLastFrameCount) - 1);
+                if (ImGui::SliderInt("Hide draw #", &hide, -1, hideMax,
+                                     hide < 0 ? "off" : "%d", ImGuiSliderFlags_AlwaysClamp)) {
+                    g_drawProbeHide.store(hide, std::memory_order_relaxed);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("-")) g_drawProbeHide.store(std::max(-1, hide - 1), std::memory_order_relaxed);
+                ImGui::SameLine();
+                if (ImGui::Button("+")) g_drawProbeHide.store(std::min(hideMax, hide + 1), std::memory_order_relaxed);
+                ImGui::Text("3D draws last frame: %u", g_drawProbeLastFrameCount);
+                std::string skyDraws;
+                for (size_t i = 0; i < g_drawProbeLastFarLocked.size() && i < 24; ++i) {
+                    if (!skyDraws.empty()) skyDraws += ", ";
+                    skyDraws += std::to_string(g_drawProbeLastFarLocked[i]);
+                }
+                if (g_drawProbeLastFarLocked.size() > 24) skyDraws += ", ...";
+                ImGui::TextWrapped("Sky (far-plane) draws last frame: %s",
+                                   skyDraws.empty() ? "none" : skyDraws.c_str());
+                if (ImGui::Button("Next sky draw")) {
+                    int next = -1;
+                    for (const uint32_t index : g_drawProbeLastFarLocked) {
+                        if (static_cast<int>(index) > hide) { next = static_cast<int>(index); break; }
+                    }
+                    g_drawProbeHide.store(next, std::memory_order_relaxed);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Show all")) g_drawProbeHide.store(-1, std::memory_order_relaxed);
+                if (hide >= 0 && g_drawProbeHiddenSignatureValid) {
+                    const auto& hidden = g_drawProbeHiddenSignature;
+                    const bool known = IsKnownCloudSignature(hidden);
+                    ImGui::Text("Hidden draw type: %s%s",
+                                NarrowAscii(DrawSignatureText(hidden)).c_str(),
+                                known ? " (marked as cloud)" : "");
+                    ImGui::BeginDisabled(known);
+                    if (ImGui::Button("Mark hidden draw as cloud")) {
+                        g_cloudSignatures.push_back(hidden);
+                        tmoxr::log::Info("Marked draw type " + NarrowAscii(DrawSignatureText(hidden)) +
+                                         " as a cloud.");
+                        QueueSettingsOverlaySave();
+                    }
+                    ImGui::EndDisabled();
+                }
+                if (ImGui::Button("Log the next frame's draws")) {
+                    g_drawProbeLogRequested.store(true, std::memory_order_relaxed);
+                }
+                ImGui::TextWrapped("Hides one draw per frame, counted from the start of the 3D scene, "
+                                   "so you can step through until something (such as the clouds) disappears. "
+                                   "The log button writes every draw's render state to the log. Not saved.");
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Interface")) {
@@ -3090,6 +3261,135 @@ bool ApplyHeadPoseToFarPlaneMatrix(const Matrix4& original, float depthRatio, bo
     return true;
 }
 
+uint32_t HashShaderBytecode(IUnknown* shader, bool pixel) {
+    if (!shader) return 0;
+    static std::vector<std::pair<IUnknown*, uint32_t>> cache;
+    for (const auto& entry : cache) {
+        if (entry.first == shader) return entry.second;
+    }
+    UINT byteCount = 0;
+    HRESULT result = pixel
+        ? static_cast<IDirect3DPixelShader9*>(shader)->GetFunction(nullptr, &byteCount)
+        : static_cast<IDirect3DVertexShader9*>(shader)->GetFunction(nullptr, &byteCount);
+    uint32_t hash = 2166136261u;
+    if (SUCCEEDED(result) && byteCount > 0) {
+        std::vector<uint8_t> bytecode(byteCount);
+        result = pixel
+            ? static_cast<IDirect3DPixelShader9*>(shader)->GetFunction(bytecode.data(), &byteCount)
+            : static_cast<IDirect3DVertexShader9*>(shader)->GetFunction(bytecode.data(), &byteCount);
+        if (SUCCEEDED(result)) {
+            for (const uint8_t byte : bytecode) hash = (hash ^ byte) * 16777619u;
+        }
+    }
+    // Keep cached shaders alive so a recreated shader cannot reuse a cached
+    // pointer with a different hash. Bounded like the vertex-shader analysis.
+    if (cache.size() < 1024) {
+        shader->AddRef();
+        cache.emplace_back(shader, hash);
+    }
+    return hash;
+}
+
+DrawSignature CurrentDrawSignature(IDirect3DDevice9* device) {
+    DrawSignature signature{};
+    signature.vertexShaderHash = HashShaderBytecode(g_stereo.vertexShader, false);
+    IDirect3DPixelShader9* pixelShader = nullptr;
+    if (SUCCEEDED(device->GetPixelShader(&pixelShader)) && pixelShader) {
+        signature.pixelShaderHash = HashShaderBytecode(pixelShader, true);
+        pixelShader->Release();
+    }
+    IDirect3DBaseTexture9* base = nullptr;
+    if (SUCCEEDED(device->GetTexture(0, &base)) && base) {
+        if (base->GetType() == D3DRTYPE_TEXTURE) {
+            D3DSURFACE_DESC desc{};
+            if (SUCCEEDED(static_cast<IDirect3DTexture9*>(base)->GetLevelDesc(0, &desc))) {
+                signature.width = desc.Width;
+                signature.height = desc.Height;
+                signature.format = desc.Format;
+            }
+        }
+        base->Release();
+    }
+    device->GetRenderState(D3DRS_SRCBLEND, &signature.sourceBlend);
+    device->GetRenderState(D3DRS_DESTBLEND, &signature.destinationBlend);
+    return signature;
+}
+
+bool IsCloudDraw(IDirect3DDevice9* device) {
+    DWORD alphaBlend = FALSE;
+    if (FAILED(device->GetRenderState(D3DRS_ALPHABLENDENABLE, &alphaBlend)) || !alphaBlend) return false;
+    const DrawSignature signature = CurrentDrawSignature(device);
+    return IsKnownCloudSignature(signature);
+}
+
+void LogProbedDraw(IDirect3DDevice9* device, uint32_t index, bool shaderMapped,
+                   const std::array<float, 16>& matrix, UINT primitiveCount, UINT vertexCount) {
+    float depthRatio = 1.0f;
+    const bool farLocked = shaderMapped && IsFarPlaneLockedMatrix(matrix, depthRatio);
+    DWORD alphaBlend = 0, sourceBlend = 0, destinationBlend = 0, zEnable = 0, zWrite = 0,
+          alphaTest = 0, cull = 0;
+    device->GetRenderState(D3DRS_ALPHABLENDENABLE, &alphaBlend);
+    device->GetRenderState(D3DRS_SRCBLEND, &sourceBlend);
+    device->GetRenderState(D3DRS_DESTBLEND, &destinationBlend);
+    device->GetRenderState(D3DRS_ZENABLE, &zEnable);
+    device->GetRenderState(D3DRS_ZWRITEENABLE, &zWrite);
+    device->GetRenderState(D3DRS_ALPHATESTENABLE, &alphaTest);
+    device->GetRenderState(D3DRS_CULLMODE, &cull);
+    IDirect3DPixelShader9* pixelShader = nullptr;
+    device->GetPixelShader(&pixelShader);
+    std::ostringstream text;
+    text << "Draw probe #" << index << ": vs=" << g_stereo.vertexShader
+         << " ps=" << pixelShader << " oPosMapped=" << shaderMapped
+         << " farLocked=" << farLocked << " prims=" << primitiveCount
+         << " verts=" << vertexCount << " blend=" << alphaBlend << " src=" << sourceBlend
+         << " dst=" << destinationBlend << " z=" << zEnable << " zwrite=" << zWrite
+         << " atest=" << alphaTest << " cull=" << cull;
+    if (pixelShader) pixelShader->Release();
+    for (DWORD stage = 0; stage < 2; ++stage) {
+        IDirect3DBaseTexture9* base = nullptr;
+        if (FAILED(device->GetTexture(stage, &base)) || !base) continue;
+        text << " tex" << stage << "=" << base;
+        if (base->GetType() == D3DRTYPE_TEXTURE) {
+            D3DSURFACE_DESC desc{};
+            if (SUCCEEDED(static_cast<IDirect3DTexture9*>(base)->GetLevelDesc(0, &desc))) {
+                text << "(" << desc.Width << "x" << desc.Height << " fmt=" << desc.Format
+                     << " levels=" << base->GetLevelCount() << ")";
+            }
+        } else {
+            text << "(type=" << base->GetType() << ")";
+        }
+        base->Release();
+    }
+    text << " sig=" << NarrowAscii(DrawSignatureText(CurrentDrawSignature(device)));
+    tmoxr::log::Info(text.str());
+}
+
+// Decides whether a replayed scene draw is dropped: the draw probe's hidden
+// index, or a cloud layer while clouds are disabled.
+bool ShouldSkipSceneDraw(IDirect3DDevice9* device, bool shaderMapped,
+                         const std::array<float, 16>& matrix, UINT primitiveCount,
+                         UINT vertexCount) {
+    const uint32_t index = g_drawProbeIndex++;
+    // The sky-draw list is only shown in the settings panel.
+    float depthRatio = 1.0f;
+    if (g_settingsOverlayOpen && shaderMapped && g_drawProbeFarLocked.size() < 256 &&
+        IsFarPlaneLockedMatrix(matrix, depthRatio)) {
+        g_drawProbeFarLocked.push_back(index);
+    }
+    if (g_drawProbeLoggingFrame && index < static_cast<uint32_t>(kDrawProbeLogLimit)) {
+        LogProbedDraw(device, index, shaderMapped, matrix, primitiveCount, vertexCount);
+    }
+    if (static_cast<int>(index) == g_drawProbeHide.load(std::memory_order_relaxed)) {
+        DWORD alphaBlend = FALSE;
+        device->GetRenderState(D3DRS_ALPHABLENDENABLE, &alphaBlend);
+        g_drawProbeHiddenSignature = CurrentDrawSignature(device);
+        // Only alpha-blended draws can be matched as clouds.
+        g_drawProbeHiddenSignatureValid = alphaBlend != FALSE;
+        return true;
+    }
+    return g_cameraSettings.disableClouds.load(std::memory_order_relaxed) && IsCloudDraw(device);
+}
+
 D3DMATRIX MultiplyD3DMatrix(const D3DMATRIX& a, const D3DMATRIX& b) {
     D3DMATRIX result{};
     const float* left = &a._11;
@@ -3909,6 +4209,22 @@ HRESULT STDMETHODCALLTYPE PresentHook(IDirect3DDevice9* device, const RECT* sour
     }
     g_stereo.replayedDrawsThisFrame = 0;
     g_stereo.stereoReplayCpuThisFrame = 0.0;
+    g_drawProbeLastFrameCount = g_drawProbeIndex;
+    if (static_cast<int>(g_drawProbeIndex) <= g_drawProbeHide.load(std::memory_order_relaxed)) {
+        g_drawProbeHiddenSignatureValid = false;
+    }
+    g_drawProbeIndex = 0;
+    g_drawProbeLastFarLocked.swap(g_drawProbeFarLocked);
+    g_drawProbeFarLocked.clear();
+    if (g_drawProbeLoggingFrame) {
+        g_drawProbeLoggingFrame = false;
+        tmoxr::log::Info("Draw probe: end of logged frame.");
+    }
+    if (g_drawProbeLogRequested.exchange(false, std::memory_order_relaxed)) {
+        g_drawProbeLoggingFrame = true;
+        tmoxr::log::Info("Draw probe: logging the 3D draws of the next frame (hidden draw #" +
+                         std::to_string(g_drawProbeHide.load(std::memory_order_relaxed)) + ").");
+    }
     const auto desktopPresentStart = std::chrono::steady_clock::now();
     const HRESULT result = g_originalPresent(device, source, destination, window, dirtyRegion);
     g_stereo.desktopPresentMilliseconds += std::chrono::duration<double, std::milli>(
@@ -4130,6 +4446,9 @@ HRESULT STDMETHODCALLTYPE DrawPrimitiveHook(IDirect3DDevice9* device, D3DPRIMITI
     AnalyzeVertexShader(g_stereo.vertexShader);
     const ShaderEyeState shaderEye = CaptureShaderEyeState(device);
     PrepareDeferredShaderEyeState(device, shaderEye);
+    if (ShouldSkipSceneDraw(device, shaderEye.active, shaderEye.original, primitiveCount, 0)) {
+        return D3D_OK;
+    }
     const D3DVIEWPORT9 gameViewport = g_stereo.gameViewport;
     const bool haveGameViewport = g_stereo.haveGameViewport;
     const bool setEyeViewport = !haveGameViewport || gameViewport.X != 0 || gameViewport.Y != 0 ||
@@ -4205,6 +4524,9 @@ HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveHook(IDirect3DDevice9* device, D3D
     AnalyzeVertexShader(g_stereo.vertexShader);
     const ShaderEyeState shaderEye = CaptureShaderEyeState(device);
     PrepareDeferredShaderEyeState(device, shaderEye);
+    if (ShouldSkipSceneDraw(device, shaderEye.active, shaderEye.original, primitiveCount, vertexCount)) {
+        return D3D_OK;
+    }
     const D3DVIEWPORT9 gameViewport = g_stereo.gameViewport;
     const bool haveGameViewport = g_stereo.haveGameViewport;
     const bool setEyeViewport = !haveGameViewport || gameViewport.X != 0 || gameViewport.Y != 0 ||
