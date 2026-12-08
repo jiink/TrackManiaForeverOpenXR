@@ -208,6 +208,68 @@ int main() {
     tmoxr::PublishControllerState(Controllers(0));
     TakeKeys();
 
+    // Parsing the ini values.
+    uint32_t buttons = 0;
+    Expect(tmoxr::ParseControllerButtons(L" a , rightgrip ", buttons) &&
+               buttons == (Bit(tmoxr::kButtonA) | Bit(tmoxr::kRightGrip)),
+           "parse: a comma list, any case, spaces ignored");
+    Expect(tmoxr::ParseControllerButtons(L"", buttons) && buttons == 0 &&
+               tmoxr::ParseControllerButtons(L"None", buttons) && buttons == 0,
+           "parse: empty and None are no button");
+    buttons = Bit(tmoxr::kButtonY);
+    Expect(!tmoxr::ParseControllerButtons(L"A, Trigger", buttons) && buttons == Bit(tmoxr::kButtonY),
+           "parse: an unknown name fails and leaves the value alone");
+    Expect(tmoxr::ControllerButtonsName(Bit(tmoxr::kButtonA) | Bit(tmoxr::kRightGrip)) == "A, RightGrip" &&
+               tmoxr::ControllerButtonsName(0) == "None",
+           "parse: button sets print back as ini names");
+    tmoxr::ControllerStick parsedStick = tmoxr::ControllerStick::Left;
+    Expect(tmoxr::ParseControllerStick(L"rightstick", parsedStick) &&
+               parsedStick == tmoxr::ControllerStick::Right &&
+               !tmoxr::ParseControllerStick(L"Right", parsedStick),
+           "parse: sticks are LeftStick or RightStick");
+
+    // Remapped: triggers swapped, respawn on A or the right grip, restart
+    // unbound, steering and menu navigation on the right stick.
+    tmoxr::ControllerBindings remapped;
+    remapped.accelerate = Bit(tmoxr::kLeftTrigger);
+    remapped.brake = Bit(tmoxr::kRightTrigger);
+    remapped.respawn = Bit(tmoxr::kButtonA) | Bit(tmoxr::kRightGrip);
+    remapped.restart = 0;
+    remapped.steer = tmoxr::ControllerStick::Right;
+    remapped.menuNavigate = tmoxr::ControllerStick::Right;
+    tmoxr::SetControllerBindings(remapped);
+    tmoxr::SetControllerRaceActive(true);
+    tmoxr::PublishControllerState(Controllers(0));
+    TakeKeys();
+    tmoxr::PublishControllerState(Controllers(Bit(tmoxr::kLeftTrigger)));
+    tmoxr::PublishControllerState(Controllers(Bit(tmoxr::kRightTrigger)));
+    tmoxr::PublishControllerState(Controllers(0));
+    Expect(TakeKeys() == (std::vector<int>{VK_UP, -VK_UP, VK_DOWN, -VK_DOWN}),
+           "remapped: left trigger accelerates, right trigger brakes");
+    tmoxr::PublishControllerState(Controllers(Bit(tmoxr::kRightGrip)));
+    tmoxr::PublishControllerState(Controllers(0));
+    tmoxr::PublishControllerState(Controllers(Bit(tmoxr::kButtonB)));
+    tmoxr::PublishControllerState(Controllers(0));
+    Expect(TakeKeys() == (std::vector<int>{VK_RETURN, -VK_RETURN}),
+           "remapped: the right grip respawns, B (unbound) sends nothing");
+    tmoxr::ControllerState rightStick = Controllers(0, 0.5f);
+    rightStick.rightStick[0] = -0.25f;
+    tmoxr::PublishControllerState(rightStick);
+    pad->GetDeviceState(sizeof(joy), &joy);
+    Expect(joy.lX == -250 && joy.lRx == 500, "remapped: the pad's X axis is the right stick, Rx the left");
+    tmoxr::SetControllerRaceActive(false);
+    tmoxr::PublishControllerState(Controllers(0));
+    TakeKeys();
+    tmoxr::PublishControllerState(Controllers(0, 0.5f));
+    Expect(TakeKeys().empty(), "remapped menus: the left stick does not navigate");
+    rightStick = Controllers(0);
+    rightStick.rightStick[0] = 0.5f;
+    tmoxr::PublishControllerState(rightStick);
+    Expect(TakeKeys() == std::vector<int>{VK_RIGHT}, "remapped menus: the right stick taps Right");
+    tmoxr::PublishControllerState(Controllers(0));
+    TakeKeys();
+    tmoxr::SetControllerBindings({});
+
     pad->Unacquire();
     pad->Release();
     input->Release();

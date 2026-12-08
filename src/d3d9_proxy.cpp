@@ -448,7 +448,7 @@ bool g_settingsOverlayControllerLeftTrigger = false;
 bool g_settingsOverlayControllerRightTrigger = false;
 bool g_settingsOverlayStickDirection[4]{};  // left, right, up, down
 // Settings tabs: the one shown last frame, and a tab the triggers selected.
-constexpr int kSettingsOverlayTabCount = 6;
+constexpr int kSettingsOverlayTabCount = 7;
 int g_settingsOverlayTab = 0;
 int g_settingsOverlayTabStep = 0;
 int g_settingsOverlayTabSelect = -1;
@@ -1252,6 +1252,45 @@ int NormalizeEyeMsaaSamples(int samples) {
     return 0;
 }
 
+// [Controllers] button bindings. A key the ini lacks keeps the built-in
+// binding; a value that does not parse is logged and keeps it too.
+tmoxr::ControllerBindings ReadControllerBindings(const std::filesystem::path& path) {
+    tmoxr::ControllerBindings bindings;
+    const auto read = [&](const wchar_t* key, const std::string& fallback) {
+        wchar_t text[256]{};
+        // The fallback names are ASCII.
+        GetPrivateProfileStringW(L"Controllers", key, std::wstring(fallback.begin(), fallback.end()).c_str(),
+                                 text, static_cast<DWORD>(std::size(text)), path.c_str());
+        return std::wstring(text);
+    };
+    const auto warn = [](const wchar_t* key, const std::wstring& value, const std::string& fallback) {
+        tmoxr::log::Warn("Unrecognised Controllers." + NarrowAscii(key) + "=" + NarrowAscii(value) +
+            "; using " + fallback + ".");
+    };
+    const auto buttons = [&](const wchar_t* key, uint32_t& target) {
+        const std::string fallback = tmoxr::ControllerButtonsName(target);
+        const std::wstring value = read(key, fallback);
+        if (!tmoxr::ParseControllerButtons(value, target)) warn(key, value, fallback);
+    };
+    const auto stick = [&](const wchar_t* key, tmoxr::ControllerStick& target) {
+        const std::string fallback = target == tmoxr::ControllerStick::Right ? "RightStick" : "LeftStick";
+        const std::wstring value = read(key, fallback);
+        if (!tmoxr::ParseControllerStick(value, target)) warn(key, value, fallback);
+    };
+    buttons(L"Accelerate", bindings.accelerate);
+    buttons(L"Brake", bindings.brake);
+    buttons(L"Respawn", bindings.respawn);
+    buttons(L"Restart", bindings.restart);
+    buttons(L"Pause", bindings.pause);
+    buttons(L"Camera", bindings.camera);
+    stick(L"Steer", bindings.steer);
+    buttons(L"MenuSelect", bindings.menuSelect);
+    buttons(L"MenuBack", bindings.menuBack);
+    stick(L"MenuNavigate", bindings.menuNavigate);
+    buttons(L"VrSettings", bindings.vrSettings);
+    return bindings;
+}
+
 void ReadCameraSettings(bool reloaded) {
     const auto& path = g_cameraSettings.configurationPath;
     const float worldScalePercent = std::clamp(
@@ -1304,6 +1343,7 @@ void ReadCameraSettings(bool reloaded) {
         GetPrivateProfileIntW(L"Diagnostics", L"Verbose", 0, path.c_str()) != 0;
     tmoxr::SetVrControllersEnabled(
         GetPrivateProfileIntW(L"Controllers", L"Enabled", 1, path.c_str()) != 0);
+    tmoxr::SetControllerBindings(ReadControllerBindings(path));
     wchar_t settingsKeyText[64]{};
     GetPrivateProfileStringW(L"Interface", L"SettingsToggleKey", L"F10",
                              settingsKeyText, static_cast<DWORD>(std::size(settingsKeyText)),
@@ -1474,6 +1514,30 @@ bool SaveSettingsOverlayConfiguration() {
             g_settingsOverlayToggleKey.load(std::memory_order_relaxed))) && succeeded;
     writeBool(L"Diagnostics", L"Verbose",
               g_cameraSettings.verboseDiagnostics.load(std::memory_order_relaxed));
+    {
+        const tmoxr::ControllerBindings bindings = tmoxr::GetControllerBindings();
+        const auto writeButtons = [&](const wchar_t* key, uint32_t buttons) {
+            // No button is written as an empty value, as the ini comments describe.
+            const std::string name = buttons ? tmoxr::ControllerButtonsName(buttons) : std::string();
+            succeeded = WriteOverlayIniValue(L"Controllers", key,
+                                             std::wstring(name.begin(), name.end())) && succeeded;
+        };
+        const auto writeStick = [&](const wchar_t* key, tmoxr::ControllerStick stick) {
+            succeeded = WriteOverlayIniValue(L"Controllers", key,
+                stick == tmoxr::ControllerStick::Right ? L"RightStick" : L"LeftStick") && succeeded;
+        };
+        writeButtons(L"Accelerate", bindings.accelerate);
+        writeButtons(L"Brake", bindings.brake);
+        writeButtons(L"Respawn", bindings.respawn);
+        writeButtons(L"Restart", bindings.restart);
+        writeButtons(L"Pause", bindings.pause);
+        writeButtons(L"Camera", bindings.camera);
+        writeStick(L"Steer", bindings.steer);
+        writeButtons(L"MenuSelect", bindings.menuSelect);
+        writeButtons(L"MenuBack", bindings.menuBack);
+        writeStick(L"MenuNavigate", bindings.menuNavigate);
+        writeButtons(L"VrSettings", bindings.vrSettings);
+    }
     WritePrivateProfileStringW(nullptr, nullptr, nullptr,
                                g_cameraSettings.configurationPath.c_str());
     if (succeeded) {
@@ -1630,6 +1694,154 @@ bool OverlaySlider(const char* label, std::atomic<float>& setting,
     return true;
 }
 
+const char* ControllerButtonDisplayName(tmoxr::ControllerButton button) {
+    static constexpr const char* kNames[] = {
+        "A", "B", "X", "Y", "Menu", "Left trigger", "Right trigger", "Left grip", "Right grip",
+        "Left stick press", "Right stick press"};
+    return kNames[button];
+}
+
+std::string ControllerButtonsDisplayName(uint32_t buttons) {
+    std::string name;
+    for (uint32_t button = 0; button <= tmoxr::kRightThumbstickPress; ++button) {
+        if (!(buttons & (1u << button))) continue;
+        if (!name.empty()) name += " + ";
+        name += ControllerButtonDisplayName(static_cast<tmoxr::ControllerButton>(button));
+    }
+    return name.empty() ? "None" : name;
+}
+
+// One row of the Controls tab: the action, then < value > arrows. Returns
+// -1 or 1 when an arrow was pressed, else 0.
+int ArrowPickerRow(const char* label, const char* value) {
+    ImGui::PushID(label);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(ImGui::GetFontSize() * 11.0f);
+    int step = 0;
+    if (ImGui::ArrowButton("##previous", ImGuiDir_Left)) step = -1;
+    ImGui::SameLine();
+    const float valueStart = ImGui::GetCursorPosX();
+    const float valueWidth = ImGui::GetFontSize() * 9.5f;
+    ImGui::SetCursorPosX(valueStart + (valueWidth - ImGui::CalcTextSize(value).x) * 0.5f);
+    ImGui::TextUnformatted(value);
+    ImGui::SameLine(valueStart + valueWidth);
+    if (ImGui::ArrowButton("##next", ImGuiDir_Right)) step = 1;
+    ImGui::PopID();
+    return step;
+}
+
+// Steps a binding through choices (button sets, with 0 for none). A set made
+// of several buttons (only possible from the ini) steps on from its first
+// button. Returns true when the value changed.
+bool ControllerBindingRow(const char* label, uint32_t& buttons, const std::vector<uint32_t>& choices) {
+    const int step = ArrowPickerRow(label, ControllerButtonsDisplayName(buttons).c_str());
+    if (!step || choices.empty()) return false;
+
+    int current = -1;
+    for (size_t index = 0; index < choices.size(); ++index) {
+        if (choices[index] == buttons) current = static_cast<int>(index);
+    }
+    if (current < 0) {
+        // Not one of the choices: start from its first button, or the start.
+        const uint32_t first = buttons & (~buttons + 1);
+        for (size_t index = 0; index < choices.size(); ++index) {
+            if (choices[index] == first) current = static_cast<int>(index);
+        }
+        if (current < 0) current = step > 0 ? -1 : 0;
+    }
+    const int count = static_cast<int>(choices.size());
+    buttons = choices[static_cast<size_t>((current + step + count) % count)];
+    return true;
+}
+
+// Either arrow switches between the two sticks.
+bool ControllerStickRow(const char* label, tmoxr::ControllerStick& stick) {
+    const bool right = stick == tmoxr::ControllerStick::Right;
+    if (!ArrowPickerRow(label, right ? "Right stick" : "Left stick")) return false;
+    stick = right ? tmoxr::ControllerStick::Left : tmoxr::ControllerStick::Right;
+    return true;
+}
+
+// Under an action, names the other actions of its context that share one of
+// its buttons: pressing it does both.
+void ControllerConflictNote(size_t action, const std::vector<std::pair<const char*, uint32_t>>& context) {
+    std::string others;
+    for (size_t other = 0; other < context.size(); ++other) {
+        if (other == action || !(context[other].second & context[action].second)) continue;
+        if (!others.empty()) others += ", ";
+        others += context[other].first;
+    }
+    if (others.empty()) return;
+    ImGui::Indent(ImGui::GetFontSize() * 11.0f);
+    ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.25f, 1.0f), "Also does: %s", others.c_str());
+    ImGui::Unindent(ImGui::GetFontSize() * 11.0f);
+}
+
+void BuildControlsTab() {
+    tmoxr::ControllerBindings bindings = tmoxr::GetControllerBindings();
+    const tmoxr::ControllerBindings before = bindings;
+
+    // Any single button, or none.
+    std::vector<uint32_t> anyButton{0};
+    for (uint32_t button = 0; button <= tmoxr::kRightThumbstickPress; ++button) {
+        anyButton.push_back(1u << button);
+    }
+    // The open/close button must not be one the panel itself uses (A, B,
+    // triggers, grips): pressing it here would also close the panel. And it
+    // cannot be none, which would leave no way back in without a keyboard.
+    const std::vector<uint32_t> panelButton{
+        1u << tmoxr::kButtonX, 1u << tmoxr::kButtonY, 1u << tmoxr::kLeftMenu,
+        1u << tmoxr::kLeftThumbstickPress, 1u << tmoxr::kRightThumbstickPress};
+
+    ImGui::TextWrapped("Use the arrows to pick the button for each action. Changes apply straight away.");
+
+    ImGui::SeparatorText("Races");
+    const std::vector<std::pair<const char*, uint32_t>> race{
+        {"Accelerate", bindings.accelerate}, {"Brake", bindings.brake},
+        {"Respawn", bindings.respawn}, {"Restart", bindings.restart},
+        {"Pause", bindings.pause}, {"Change camera", bindings.camera},
+        {"Open / close this panel", bindings.vrSettings}};
+    uint32_t* raceBindings[] = {&bindings.accelerate, &bindings.brake, &bindings.respawn,
+                                &bindings.restart, &bindings.pause, &bindings.camera};
+    for (size_t action = 0; action < std::size(raceBindings); ++action) {
+        ControllerBindingRow(race[action].first, *raceBindings[action], anyButton);
+        ControllerConflictNote(action, race);
+    }
+    ControllerStickRow("Steer", bindings.steer);
+
+    ImGui::SeparatorText("Game menus");
+    const std::vector<std::pair<const char*, uint32_t>> menus{
+        {"Select", bindings.menuSelect}, {"Back", bindings.menuBack},
+        {"Open / close this panel", bindings.vrSettings}};
+    uint32_t* menuBindings[] = {&bindings.menuSelect, &bindings.menuBack};
+    for (size_t action = 0; action < std::size(menuBindings); ++action) {
+        ControllerBindingRow(menus[action].first, *menuBindings[action], anyButton);
+        ControllerConflictNote(action, menus);
+    }
+    ControllerStickRow("Navigate", bindings.menuNavigate);
+
+    ImGui::SeparatorText("This panel");
+    ControllerBindingRow("Open / close", bindings.vrSettings, panelButton);
+    {
+        // The panel's own entry is last in both contexts; show the actions it
+        // shares a button with in either.
+        auto all = race;
+        all.insert(all.end() - 1, menus.begin(), menus.end() - 1);
+        ControllerConflictNote(all.size() - 1, all);
+    }
+    ImGui::TextDisabled("Inside this panel: left stick moves, A selects, B goes back,");
+    ImGui::TextDisabled("the triggers switch tabs. These cannot be changed.");
+
+    ImGui::Spacing();
+    if (ImGui::Button("Reset controls to defaults")) bindings = {};
+
+    if (!(bindings == before)) {
+        tmoxr::SetControllerBindings(bindings);
+        QueueSettingsOverlaySave();
+    }
+}
+
 // A settings tab that the VR controller triggers can also select.
 bool BeginSettingsOverlayTab(const char* label, int index) {
     const ImGuiTabItemFlags flags =
@@ -1658,9 +1870,12 @@ void BuildSettingsOverlay() {
     if (ImGui::Begin("TrackMania Forever OpenXR", &remainOpen,
                      ImGuiWindowFlags_NoCollapse)) {
         ImGui::Text("%s or Escape closes this panel", toggleKey.c_str());
-        ImGui::TextWrapped("VR controllers: X opens/closes, the left stick moves, A selects (on a slider, "
+        const uint32_t vrSettingsButtons = tmoxr::GetControllerBindings().vrSettings;
+        const std::string openCloseHelp = vrSettingsButtons
+            ? tmoxr::ControllerButtonsName(vrSettingsButtons) + " opens/closes, " : std::string();
+        ImGui::TextWrapped("VR controllers: %sthe left stick moves, A selects (on a slider, "
                            "A then stick left/right; hold a grip for fine/fast), B goes back, "
-                           "the triggers switch tabs.");
+                           "the triggers switch tabs.", openCloseHelp.c_str());
         ImGui::TextWrapped("Changes apply immediately and are saved automatically to Documents\\TrackMania\\TMFOXR.ini.");
         ImGui::Separator();
 
@@ -1684,7 +1899,11 @@ void BuildSettingsOverlay() {
                     "an OpenXR origin jump and snapped back. Disable this to move farther physically.");
                 ImGui::EndTabItem();
             }
-            if (BeginSettingsOverlayTab("Camera", 1)) {
+            if (BeginSettingsOverlayTab("Controls", 1)) {
+                BuildControlsTab();
+                ImGui::EndTabItem();
+            }
+            if (BeginSettingsOverlayTab("Camera", 2)) {
                 OverlayCheckbox("Enable cockpit camera offset", g_cameraSettings.cockpitEnabled);
                 ImGui::SeparatorText("Clipping planes");
                 OverlaySlider("Near clip", g_cameraSettings.cockpitNearClip,
@@ -1737,7 +1956,7 @@ void BuildSettingsOverlay() {
                 OverlaySlider("Forward / back", profile.forward, -2.0f, 2.0f, "%.3f m");
                 ImGui::EndTabItem();
             }
-            if (BeginSettingsOverlayTab("Graphics", 2)) {
+            if (BeginSettingsOverlayTab("Graphics", 3)) {
                 OverlayCheckbox("Disable clouds", g_cameraSettings.disableClouds);
                 ImGui::Text("Cloud draw types: %zu built in, %zu marked by you",
                             std::size(kBuiltInCloudSignatures), g_cloudSignatures.size());
@@ -1766,7 +1985,7 @@ void BuildSettingsOverlay() {
                 }
                 ImGui::EndTabItem();
             }
-            if (BeginSettingsOverlayTab("Performance", 3)) {
+            if (BeginSettingsOverlayTab("Performance", 4)) {
                 OverlayCheckbox("Mirror one eye to the desktop", g_cameraSettings.mirrorEyeToDesktop);
                 OverlayCheckbox("Enable headset-aligned frustum culling fix", g_cameraSettings.frustumCullingFix);
                 ImGui::Spacing();
@@ -1774,7 +1993,7 @@ void BuildSettingsOverlay() {
                 ImGui::TextWrapped("D3D9On12 is selected before the graphics device is created, so this change takes effect after restarting the game.");
                 ImGui::EndTabItem();
             }
-            if (BeginSettingsOverlayTab("Diagnostics", 4)) {
+            if (BeginSettingsOverlayTab("Diagnostics", 5)) {
                 if (OverlayCheckbox("Verbose diagnostic logging", g_cameraSettings.verboseDiagnostics)) {
                     tmoxr::VrBridge::Instance().SetVerboseDiagnostics(
                         g_cameraSettings.verboseDiagnostics.load(std::memory_order_relaxed));
@@ -1832,7 +2051,7 @@ void BuildSettingsOverlay() {
                                    "The log button writes every draw's render state to the log. Not saved.");
                 ImGui::EndTabItem();
             }
-            if (BeginSettingsOverlayTab("Interface", 5)) {
+            if (BeginSettingsOverlayTab("Interface", 6)) {
                 ImGui::Text("Settings toggle key: %s", toggleKey.c_str());
                 if (g_settingsOverlayCapturingKey) {
                     ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.25f, 1.0f),
@@ -1908,7 +2127,15 @@ void BuildSettingsOverlayHint() {
                      ImGuiWindowFlags_NoSavedSettings)) {
         const std::string toggleKey = SettingsOverlayKeyDisplayName(
             g_settingsOverlayToggleKey.load(std::memory_order_relaxed));
-        ImGui::Text("Press %s or X on the left controller to open VR settings", toggleKey.c_str());
+        const tmoxr::ControllerBindings bindings = tmoxr::GetControllerBindings();
+        if (bindings.vrSettings == tmoxr::ControllerBindings{}.vrSettings) {
+            ImGui::Text("Press %s or X on the left controller to open VR settings", toggleKey.c_str());
+        } else if (bindings.vrSettings) {
+            ImGui::Text("Press %s or %s on the VR controllers to open VR settings", toggleKey.c_str(),
+                        tmoxr::ControllerButtonsName(bindings.vrSettings).c_str());
+        } else {
+            ImGui::Text("Press %s to open VR settings", toggleKey.c_str());
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar();
@@ -3974,11 +4201,13 @@ void CaptureMouseCursor(IDirect3DDevice9* device, HWND window) {
     if (beginTemporaryScene) g_originalEndScene(device);
 }
 
-// X on the left VR controller toggles the panel. While it is open, B closes
-// it when there is nothing (a slider, a popup, key capture) to back out of.
+// The VrSettings binding (X on the left controller by default) toggles the
+// panel. While it is open, B closes it when there is nothing (a slider, a
+// popup, key capture) to back out of.
 // Runs before ImGui::NewFrame, so the queries see the last frame's state.
 void HandleSettingsOverlayControllerButtons(const tmoxr::ControllerState& controller) {
-    const bool x = controller.connected && controller.Pressed(tmoxr::kButtonX);
+    const bool x = controller.connected &&
+        controller.AnyPressed(tmoxr::GetControllerBindings().vrSettings);
     const bool b = controller.connected && controller.Pressed(tmoxr::kButtonB);
     const bool xPressed = x && !g_settingsOverlayControllerX;
     const bool bPressed = b && !g_settingsOverlayControllerB;

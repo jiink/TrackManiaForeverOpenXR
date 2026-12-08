@@ -38,6 +38,7 @@ DllGetClassObjectFn g_dinputClassObject = nullptr;
 
 std::mutex g_controllerMutex;
 ControllerState g_controllerState;
+ControllerBindings g_controllerBindings;  // guarded by g_controllerMutex
 std::atomic<bool> g_controllerRace{false};
 std::atomic<bool> g_controllersEnabled{true};
 std::atomic<bool> g_controllerMenuCaptured{false};
@@ -82,6 +83,8 @@ UINT SendControllerKey(WORD virtualKey, bool extended, bool down) {
 // wrapped device). Keys are only sent while the game window has focus, so
 // nothing is ever typed into another program.
 //
+// Which button does what comes from ControllerBindings ([Controllers] in
+// TMFOXR.ini); the defaults are given here.
 // Menus: the left stick taps the arrow keys, A is Enter, B is Esc.
 // Races, including their "press any key", pause and finish screens: the
 // game's default keys are held with the button. Right trigger Up
@@ -90,7 +93,7 @@ UINT SendControllerKey(WORD virtualKey, bool extended, bool down) {
 // 1, 2, 3 in turn (camera). The left stick steers through the virtual pad.
 class ControllerKeys {
 public:
-    void Update(const ControllerState& state) {
+    void Update(const ControllerState& state, const ControllerBindings& bindings) {
         const ULONGLONG now = GetTickCount64();
         if (state.race != race_) {
             ReleaseAll();
@@ -98,12 +101,12 @@ public:
         }
         std::array<bool, kKeyCount> wanted{};
         if (state.race) {
-            wanted[Up] = state.Pressed(kRightTrigger);
-            wanted[Down] = state.Pressed(kLeftTrigger);
-            wanted[Enter] = state.Pressed(kButtonA);
-            wanted[Backspace] = wanted[Delete] = state.Pressed(kButtonB);
-            wanted[Escape] = state.Pressed(kLeftMenu);
-            const bool cameraButton = state.Pressed(kButtonY);
+            wanted[Up] = state.AnyPressed(bindings.accelerate);
+            wanted[Down] = state.AnyPressed(bindings.brake);
+            wanted[Enter] = state.AnyPressed(bindings.respawn);
+            wanted[Backspace] = wanted[Delete] = state.AnyPressed(bindings.restart);
+            wanted[Escape] = state.AnyPressed(bindings.pause);
+            const bool cameraButton = state.AnyPressed(bindings.camera);
             if (cameraButton && !cameraButtonDown_) {
                 cameraTap_ = nextCamera_;
                 nextCamera_ = (nextCamera_ + 1) % 3;
@@ -113,12 +116,14 @@ public:
             cameraButtonDown_ = cameraButton;
             if (now < cameraTapUntil_) wanted[One + cameraTap_] = true;
         } else {
-            wanted[Left] = StickTap(Left, -state.leftStick[0], now);
-            wanted[Right] = StickTap(Right, state.leftStick[0], now);
-            wanted[Up] = StickTap(Up, state.leftStick[1], now);
-            wanted[Down] = StickTap(Down, -state.leftStick[1], now);
-            wanted[Enter] = state.Pressed(kButtonA);
-            wanted[Escape] = state.Pressed(kButtonB);
+            const float* stick = bindings.menuNavigate == ControllerStick::Right
+                ? state.rightStick : state.leftStick;
+            wanted[Left] = StickTap(Left, -stick[0], now);
+            wanted[Right] = StickTap(Right, stick[0], now);
+            wanted[Up] = StickTap(Up, stick[1], now);
+            wanted[Down] = StickTap(Down, -stick[1], now);
+            wanted[Enter] = state.AnyPressed(bindings.menuSelect);
+            wanted[Escape] = state.AnyPressed(bindings.menuBack);
         }
         for (size_t key = 0; key < kKeyCount; ++key) Set(key, wanted[key]);
     }
@@ -251,14 +256,19 @@ DWORD ObjectTypeId(const JoypadObject& object) {
 // (the left trigger, button 2, respawned the car). The buttons stay listed so
 // existing bindings do not break. In menus the sticks read centred, because
 // the left stick sends arrow keys there instead.
-float ObjectValue(const JoypadObject& object, const ControllerState& state) {
+// The X/Y axes (which TrackMania's default pad bindings steer with) follow the
+// Steer stick from the bindings; Rx/Ry are the other stick.
+float ObjectValue(const JoypadObject& object, const ControllerState& state, ControllerStick steer) {
     if (!state.connected || !state.race) return 0.0f;
     if (object.kind == ObjectKind::Button) return 0.0f;
+    const bool steerRight = steer == ControllerStick::Right;
+    const float* main = steerRight ? state.rightStick : state.leftStick;
+    const float* other = steerRight ? state.leftStick : state.rightStick;
     switch (object.instance) {
-    case 0: return state.leftStick[0];
-    case 1: return -state.leftStick[1];
-    case 2: return state.rightStick[0];
-    default: return -state.rightStick[1];
+    case 0: return main[0];
+    case 1: return -main[1];
+    case 2: return other[0];
+    default: return -other[1];
     }
 }
 
@@ -683,10 +693,11 @@ private:
 
     void Update() {
         const ControllerState state = GetControllerState();
+        const ControllerStick steer = GetControllerBindings().steer;
         const DWORD now = GetTickCount();
         bool changed = false;
         for (size_t object = 0; object < Objects().size(); ++object) {
-            const float value = ObjectValue(Objects()[object], state);
+            const float value = ObjectValue(Objects()[object], state, steer);
             const DWORD previous = EncodedValue(object, current_[object]);
             current_[object] = value;
             const DWORD encoded = EncodedValue(object, value);
@@ -850,8 +861,10 @@ ControllerState GetControllerState() {
 
 void PublishControllerState(const ControllerState& incoming) {
     ControllerState state = incoming;
+    ControllerBindings bindings;
     {
         std::lock_guard lock(g_controllerMutex);
+        bindings = g_controllerBindings;
         if (!g_controllersEnabled.load(std::memory_order_relaxed)) state = {};
         state.race = g_controllerRace.load(std::memory_order_relaxed);
         const bool captured = g_controllerMenuCaptured.load(std::memory_order_relaxed);
@@ -873,7 +886,7 @@ void PublishControllerState(const ControllerState& incoming) {
     }
     // Only the OpenXR bridge publishes, so the menu keys need no lock.
     if (state.connected && (g_testKeySender || GameWindowHasFocus())) {
-        g_controllerKeys.Update(state);
+        g_controllerKeys.Update(state, bindings);
     } else {
         g_controllerKeys.ReleaseAll();
     }
@@ -896,6 +909,130 @@ void SetVrControllersEnabled(bool enabled) {
     if (previous != enabled) {
         log::Info(enabled ? "VR controllers enabled." : "VR controllers disabled ([Controllers] Enabled=0).");
     }
+}
+
+namespace {
+// Names as written in TMFOXR.ini, indexed by ControllerButton.
+constexpr std::array<std::wstring_view, 11> kButtonNames{
+    L"A", L"B", L"X", L"Y", L"Menu", L"LeftTrigger", L"RightTrigger",
+    L"LeftGrip", L"RightGrip", L"LeftStickPress", L"RightStickPress"};
+
+std::wstring_view Trim(std::wstring_view text) {
+    while (!text.empty() && iswspace(text.front())) text.remove_prefix(1);
+    while (!text.empty() && iswspace(text.back())) text.remove_suffix(1);
+    return text;
+}
+
+bool SameName(std::wstring_view a, std::wstring_view b) {
+    return a.size() == b.size() &&
+           CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
+                                b.data(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
+
+std::string Narrow(std::wstring_view text) {
+    std::string narrow;
+    for (const wchar_t character : text) narrow.push_back(static_cast<char>(character));  // the names are ASCII
+    return narrow;
+}
+
+struct BoundAction {
+    const char* name;
+    uint32_t buttons;
+};
+
+// Warns about each button that two actions of one context share: only one of
+// them would be usable, or both would fire together.
+void WarnSharedButtons(const char* context, const std::vector<BoundAction>& actions) {
+    for (size_t first = 0; first < actions.size(); ++first) {
+        for (size_t second = first + 1; second < actions.size(); ++second) {
+            const uint32_t shared = actions[first].buttons & actions[second].buttons;
+            if (!shared) continue;
+            log::Warn(std::string("VR controllers: ") + ControllerButtonsName(shared) + " is bound to both " +
+                actions[first].name + " and " + actions[second].name + " in " + context +
+                "; pressing it does both.");
+        }
+    }
+}
+} // namespace
+
+bool ParseControllerButtons(std::wstring_view text, uint32_t& buttons) {
+    uint32_t parsed = 0;
+    while (true) {
+        const size_t comma = text.find(L',');
+        const std::wstring_view name = Trim(text.substr(0, comma));
+        if (!name.empty() && !SameName(name, L"None")) {
+            const auto found = std::find_if(kButtonNames.begin(), kButtonNames.end(),
+                [&](std::wstring_view candidate) { return SameName(candidate, name); });
+            if (found == kButtonNames.end()) return false;
+            parsed |= 1u << (found - kButtonNames.begin());
+        }
+        if (comma == std::wstring_view::npos) break;
+        text.remove_prefix(comma + 1);
+    }
+    buttons = parsed;
+    return true;
+}
+
+bool ParseControllerStick(std::wstring_view text, ControllerStick& stick) {
+    text = Trim(text);
+    if (SameName(text, L"LeftStick")) {
+        stick = ControllerStick::Left;
+    } else if (SameName(text, L"RightStick")) {
+        stick = ControllerStick::Right;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+std::string ControllerButtonsName(uint32_t buttons) {
+    std::string name;
+    for (size_t button = 0; button < kButtonNames.size(); ++button) {
+        if (!(buttons & (1u << button))) continue;
+        if (!name.empty()) name += ", ";
+        name += Narrow(kButtonNames[button]);
+    }
+    return name.empty() ? "None" : name;
+}
+
+void SetControllerBindings(const ControllerBindings& bindings) {
+    {
+        std::lock_guard lock(g_controllerMutex);
+        // Log on the first call, and after that only when the layout changes
+        // (the ini is read again whenever it is saved).
+        static bool logged = false;
+        const bool changed = !logged || !(g_controllerBindings == bindings);
+        g_controllerBindings = bindings;
+        if (!changed) return;
+        logged = true;
+    }
+    const auto stick = [](ControllerStick value) {
+        return value == ControllerStick::Right ? "RightStick" : "LeftStick";
+    };
+    log::Info("VR controller bindings: race: accelerate=" + ControllerButtonsName(bindings.accelerate) +
+        ", brake=" + ControllerButtonsName(bindings.brake) +
+        ", respawn=" + ControllerButtonsName(bindings.respawn) +
+        ", restart=" + ControllerButtonsName(bindings.restart) +
+        ", pause=" + ControllerButtonsName(bindings.pause) +
+        ", camera=" + ControllerButtonsName(bindings.camera) +
+        ", steer=" + stick(bindings.steer) +
+        "; menus: select=" + ControllerButtonsName(bindings.menuSelect) +
+        ", back=" + ControllerButtonsName(bindings.menuBack) +
+        ", navigate=" + stick(bindings.menuNavigate) +
+        "; VR settings=" + ControllerButtonsName(bindings.vrSettings) + ".");
+    WarnSharedButtons("races", {
+        {"Accelerate", bindings.accelerate}, {"Brake", bindings.brake},
+        {"Respawn", bindings.respawn}, {"Restart", bindings.restart},
+        {"Pause", bindings.pause}, {"Camera", bindings.camera},
+        {"VrSettings", bindings.vrSettings}});
+    WarnSharedButtons("menus", {
+        {"MenuSelect", bindings.menuSelect}, {"MenuBack", bindings.menuBack},
+        {"VrSettings", bindings.vrSettings}});
+}
+
+ControllerBindings GetControllerBindings() {
+    std::lock_guard lock(g_controllerMutex);
+    return g_controllerBindings;
 }
 
 void SetControllerKeySenderForTesting(ControllerKeySender sender) {

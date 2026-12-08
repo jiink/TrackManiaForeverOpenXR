@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <string_view>
 
 namespace tmoxr {
 // VR controller buttons, independent of the OpenXR interaction profile.
@@ -28,7 +30,46 @@ struct ControllerState {
     bool race = false;      // true while a challenge is loaded, false in menus
 
     bool Pressed(ControllerButton button) const { return (buttons >> button) & 1u; }
+    // True while any button of a set (bit n = ControllerButton n) is down.
+    bool AnyPressed(uint32_t set) const { return (buttons & set) != 0; }
 };
+
+enum class ControllerStick { Left, Right };
+
+// Which buttons do what, from [Controllers] in TMFOXR.ini. Each action is a
+// set of buttons (bit n = ControllerButton n; 0 = unbound). The defaults are
+// the built-in layout, used for any key the ini does not have.
+struct ControllerBindings {
+    // Races.
+    uint32_t accelerate = 1u << kRightTrigger;
+    uint32_t brake = 1u << kLeftTrigger;
+    uint32_t respawn = 1u << kButtonA;
+    uint32_t restart = 1u << kButtonB;
+    uint32_t pause = 1u << kLeftMenu;
+    uint32_t camera = 1u << kButtonY;
+    ControllerStick steer = ControllerStick::Left;
+    // Game menus.
+    uint32_t menuSelect = 1u << kButtonA;
+    uint32_t menuBack = 1u << kButtonB;
+    ControllerStick menuNavigate = ControllerStick::Left;
+    // Opens and closes the VR settings panel, in races and menus.
+    uint32_t vrSettings = 1u << kButtonX;
+
+    bool operator==(const ControllerBindings&) const = default;
+};
+
+// "A, RightGrip" -> a button set. Names are case-insensitive and separated by
+// commas; an empty text or "None" is no button. False on an unknown name.
+bool ParseControllerButtons(std::wstring_view text, uint32_t& buttons);
+// "LeftStick" or "RightStick". False otherwise.
+bool ParseControllerStick(std::wstring_view text, ControllerStick& stick);
+// "A, RightGrip", or "None" for an empty set.
+std::string ControllerButtonsName(uint32_t buttons);
+
+// Thread-safe. Logs the layout when it changes, and a warning for any button
+// that two actions share in races or in menus.
+void SetControllerBindings(const ControllerBindings& bindings);
+ControllerBindings GetControllerBindings();
 
 // Thread-safe; returns a neutral, disconnected state before tracking starts.
 ControllerState GetControllerState();
