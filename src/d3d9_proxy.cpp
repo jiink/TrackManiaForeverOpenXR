@@ -1658,7 +1658,7 @@ void BuildSettingsOverlay() {
     if (ImGui::Begin("TrackMania Forever OpenXR", &remainOpen,
                      ImGuiWindowFlags_NoCollapse)) {
         ImGui::Text("%s or Escape closes this panel", toggleKey.c_str());
-        ImGui::TextWrapped("VR controllers: X opens/closes, either stick moves, A selects (on a slider, "
+        ImGui::TextWrapped("VR controllers: X opens/closes, the left stick moves, A selects (on a slider, "
                            "A then stick left/right; hold a grip for fine/fast), B goes back, "
                            "the triggers switch tabs.");
         ImGui::TextWrapped("Changes apply immediately and are saved automatically to Documents\\TrackMania\\TMFOXR.ini.");
@@ -3998,7 +3998,7 @@ void HandleSettingsOverlayControllerButtons(const tmoxr::ControllerState& contro
 }
 
 // Feeds the VR controllers to ImGui as a gamepad, after the Win32 backend's
-// own (XInput) gamepad update: either stick is the D-pad, A activates, B
+// own (XInput) gamepad update: the left stick is the D-pad, A activates, B
 // cancels, the grips are the slow/fast slider tweak buttons, and the triggers
 // step through the tabs.
 void FeedSettingsOverlayController(const tmoxr::ControllerState& controller) {
@@ -4009,9 +4009,7 @@ void FeedSettingsOverlayController(const tmoxr::ControllerState& controller) {
         return connected && controller.Pressed(id);
     };
     const auto stick = [&](int axis, float sign) {
-        const float value = sign * (std::abs(controller.leftStick[axis]) >= std::abs(controller.rightStick[axis])
-            ? controller.leftStick[axis] : controller.rightStick[axis]);
-        return connected ? value : 0.0f;
+        return connected ? sign * controller.leftStick[axis] : 0.0f;
     };
     const float deflection[4] = {stick(0, -1.0f), stick(0, 1.0f), stick(1, 1.0f), stick(1, -1.0f)};
     const ImGuiKey dpad[4] = {ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight,
