@@ -71,6 +71,29 @@ You can install this mod manually, or with a mod loader. The manual method takes
 
 ## Things U gotta know
 
+### VR controller controls
+
+![VR controller controls](docs/quest-controls.png)
+
+You can change which button does what on the Controls tab of the VR settings (see [In-VR settings](#in-vr-settings)). Or edit `Documents\TrackMania\TMFOXR.ini`, under `[Controllers]`. If your file doesn't have these lines yet, add the ones you want to change; any you leave out keep the default. Changes apply as soon as you save the file.
+
+```ini
+[Controllers]
+# Buttons: A, B, X, Y, Menu, LeftTrigger, RightTrigger, LeftGrip, RightGrip,
+# LeftStickPress, RightStickPress. Several separated by commas, or empty for none.
+Accelerate=RightTrigger
+Brake=LeftTrigger
+Respawn=A
+Restart=B
+Pause=Menu
+Camera=Y
+Steer=LeftStick
+MenuSelect=A
+MenuBack=B
+MenuNavigate=LeftStick
+VrSettings=X
+```
+
 ### First person mode
 
 To enter first person mode, press 3 on your keyboard (going by default controls)
@@ -87,7 +110,7 @@ Note that after installing this, you have to actually equip the HD skins in the 
 
 ### In-VR settings
 
-By default, press press X on the left VR controller or F10 on the keyboard while in-game to open the VR settings menu.
+By default, press X on the left VR controller or F10 on the keyboard while in-game to open the VR settings menu.
 
 ### Note on computing shadows
 
