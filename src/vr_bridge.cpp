@@ -3,6 +3,7 @@
 #include "controller_input.h"
 #include "log.h"
 #include "meta_runtime_workaround.h"
+#include "pointer_filter.h"
 #include "runtime_paths.h"
 
 #include <Windows.h>
@@ -293,6 +294,8 @@ struct VrBridge::Impl {
         std::array<bool, 2> captured{};      // this trigger pull belongs to the pointer, not the game
         uint32_t hand = 1;
         bool holdingStill = false;           // the aim is frozen at the pull until it really moves
+        PointerFilter filter;                // steadies the dot against hand tremor
+        XrTime filterTime = 0;
         XrVector3f start{};                  // beam start in the tracking space
         UiPointer pointer;
     } laser;
@@ -1422,20 +1425,25 @@ struct VrBridge::Impl {
         const float x = std::clamp(hits[hand].x, 0.0f, 1.0f);
         const float y = std::clamp(hits[hand].y, 0.0f, 1.0f);
         laser.start = starts[hand];
+        const float elapsed = static_cast<float>(
+            static_cast<double>(activeFrameState.predictedDisplayTime - laser.filterTime) / 1e9);
+        laser.filterTime = activeFrameState.predictedDisplayTime;
         if (!pointer.active) {
             pointer.active = true;
             pointer.x = x;
             pointer.y = y;
+            laser.filter.Reset(x, y);
             return;
         }
-        const float moved = std::hypot(x - pointer.x, y - pointer.y);
         // Pulling the trigger tips the controller; keep the click where it was aimed.
-        if (!pointer.pressed || moved > 0.02f) laser.holdingStill = false;
-        if (laser.holdingStill) return;
-        // Steady the hand's tremor without lagging behind real movement.
-        const float follow = std::clamp(0.2f + moved * 40.0f, 0.2f, 1.0f);
-        pointer.x += (x - pointer.x) * follow;
-        pointer.y += (y - pointer.y) * follow;
+        if (!pointer.pressed || std::hypot(x - pointer.x, y - pointer.y) > 0.02f) laser.holdingStill = false;
+        if (laser.holdingStill) {
+            laser.filter.Reset(pointer.x, pointer.y);
+            return;
+        }
+        laser.filter.Update(x, y, elapsed);
+        pointer.x = laser.filter.X();
+        pointer.y = laser.filter.Y();
     }
 
     // One small image holds the beam and the dot (normal and pressed).

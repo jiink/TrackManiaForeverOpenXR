@@ -104,6 +104,12 @@ target_compile_definitions(virtual_joypad_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMI
 target_include_directories(virtual_joypad_smoke PRIVATE src)
 target_link_libraries(virtual_joypad_smoke PRIVATE dinput8 dxguid user32)
 
+# Measures the laser pointer's hand-tremor smoothing.
+add_executable(pointer_filter_smoke EXCLUDE_FROM_ALL tests/pointer_filter_smoke.cpp)
+target_compile_features(pointer_filter_smoke PRIVATE cxx_std_20)
+target_compile_definitions(pointer_filter_smoke PRIVATE NOMINMAX)
+target_include_directories(pointer_filter_smoke PRIVATE src)
+
 # A pretend 32-bit OpenXR headset for testing in the real game without hardware;
 # driven by tests/simulated_headset.py.
 add_library(simulated_openxr_runtime MODULE EXCLUDE_FROM_ALL tests/simulated_openxr_runtime.cpp)
