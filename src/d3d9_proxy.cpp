@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -447,6 +448,19 @@ bool g_settingsOverlayControllerB = false;  // B was down last frame
 bool g_settingsOverlayControllerLeftTrigger = false;
 bool g_settingsOverlayControllerRightTrigger = false;
 bool g_settingsOverlayStickDirection[4]{};  // left, right, up, down
+// The part of the UI screen the open panel covers, for the laser pointer.
+tmoxr::UiPointerRegion g_settingsOverlayRegion;
+// The laser pointer drives the mouse cursor, so its own cursor is not drawn.
+bool g_laserMovesCursor = false;
+// Where the laser last put the cursor. It stays there when the laser goes away
+// (resuming a race, say), and is then not drawn until the real mouse moves it.
+POINT g_laserCursor{LONG_MIN, LONG_MIN};
+
+bool CursorLeftByLaser(const POINT& cursor) {
+    // Compared this way round because the unset position is LONG_MIN.
+    return cursor.x <= g_laserCursor.x + 2 && cursor.x >= g_laserCursor.x - 2LL &&
+           cursor.y <= g_laserCursor.y + 2 && cursor.y >= g_laserCursor.y - 2LL;
+}
 // Settings tabs: the one shown last frame, and a tab the triggers selected.
 constexpr int kSettingsOverlayTabCount = 7;
 int g_settingsOverlayTab = 0;
@@ -1831,7 +1845,8 @@ void BuildControlsTab() {
         ControllerConflictNote(all.size() - 1, all);
     }
     ImGui::TextDisabled("Inside this panel: left stick moves, A selects, B goes back,");
-    ImGui::TextDisabled("the triggers switch tabs. These cannot be changed.");
+    ImGui::TextDisabled("the triggers switch tabs, or click where you point.");
+    ImGui::TextDisabled("These cannot be changed.");
 
     ImGui::Spacing();
     if (ImGui::Button("Reset controls to defaults")) bindings = {};
@@ -1873,7 +1888,7 @@ void BuildSettingsOverlay() {
         const uint32_t vrSettingsButtons = tmoxr::GetControllerBindings().vrSettings;
         const std::string openCloseHelp = vrSettingsButtons
             ? tmoxr::ControllerButtonsName(vrSettingsButtons) + " opens/closes, " : std::string();
-        ImGui::TextWrapped("VR controllers: %sthe left stick moves, A selects (on a slider, "
+        ImGui::TextWrapped("VR controllers: point and pull the trigger to click. Or: %sthe left stick moves, A selects (on a slider, "
                            "A then stick left/right; hold a grip for fine/fast), B goes back, "
                            "the triggers switch tabs.", openCloseHelp.c_str());
         ImGui::TextWrapped("Changes apply immediately and are saved automatically to Documents\\TrackMania\\TMFOXR.ini.");
@@ -2099,12 +2114,24 @@ void BuildSettingsOverlay() {
             ImGui::TextDisabled("Saving changes...");
         }
     }
+    g_settingsOverlayRegion = {};
+    g_settingsOverlayRegion.enabled = true;
+    // Popups may reach outside the panel's window.
+    if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
+        io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f) {
+        const ImVec2 position = ImGui::GetWindowPos();
+        const ImVec2 size = ImGui::GetWindowSize();
+        g_settingsOverlayRegion.left = position.x / io.DisplaySize.x;
+        g_settingsOverlayRegion.top = position.y / io.DisplaySize.y;
+        g_settingsOverlayRegion.right = (position.x + size.x) / io.DisplaySize.x;
+        g_settingsOverlayRegion.bottom = (position.y + size.y) / io.DisplaySize.y;
+    }
     ImGui::End();
     if (!remainOpen) SetSettingsOverlayOpen(false);
     if (g_settingsOverlayDirty && GetTickCount64() >= g_settingsOverlaySaveAt) {
         SaveSettingsOverlayConfiguration();
     }
-    io.MouseDrawCursor = g_settingsOverlayOpen;
+    io.MouseDrawCursor = g_settingsOverlayOpen && !g_laserMovesCursor;
 }
 
 void BuildSettingsOverlayHint() {
@@ -2168,6 +2195,123 @@ void UpdateSelectedCameraFromKeyboard() {
             (GetAsyncKeyState('0' + camera) & 0x8000) != 0;
         const bool wasDown = g_cameraSettings.cameraKeyDown[camera].exchange(down, std::memory_order_relaxed);
         if (down && !wasDown) SelectCamera(camera);
+    }
+}
+
+// Whether TrackMania has a menu or dialog open (pause menu, finish menu, ...).
+bool GameMenuOpen(const uint8_t* game) {
+    // CGameApp::ActiveMenus, a buffer of CGameMenu references that starts with
+    // its count. The offset is from the member table of every supported
+    // executable (class member 0x0300500B).
+    constexpr size_t activeMenusOffset = 0xC8;
+    uint32_t count = 0;
+    if (!game || !IsReadableRange(game + activeMenusOffset, sizeof(count))) return false;
+    std::memcpy(&count, game + activeMenusOffset, sizeof(count));
+    return count != 0;
+}
+
+// The laser pointer works on the settings panel and on the game's menus. In a
+// race the UI screen shows the HUD, so there it needs an open menu.
+void UpdateUiPointerRegion() {
+    tmoxr::UiPointerRegion region;
+    if (g_settingsOverlayOpen) {
+        region = g_settingsOverlayRegion;
+    } else {
+        region.enabled = !tmoxr::ControllerRaceActive() ||
+            (GetExecutableLayout() && GameMenuOpen(static_cast<const uint8_t*>(
+                g_trackManiaApp.load(std::memory_order_relaxed))));
+    }
+    region.enabled = region.enabled && tmoxr::VrControllersEnabled() && GameHasKeyboardFocus();
+    tmoxr::VrBridge::Instance().SetUiPointerRegion(region);
+}
+
+void SendMouseButton(bool down) {
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    // SendInput speaks of physical buttons; the primary one may be swapped.
+    input.mi.dwFlags = GetSystemMetrics(SM_SWAPBUTTON)
+        ? (down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP)
+        : (down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP);
+    if (!SendInput(1, &input, sizeof(input))) {
+        static bool logged = false;
+        if (!logged) tmoxr::log::Warn("Laser pointer: SendInput refused a mouse click (error " +
+                                      std::to_string(GetLastError()) + ").");
+        logged = true;
+    }
+}
+
+// Turns the laser pointer into the Windows mouse, which both TrackMania's menus
+// and the settings panel read.
+void DriveMouseWithLaser(HWND window) {
+    static bool buttonDown = false;
+    static bool clickPending = false;
+    static uint32_t seenPresses = 0;
+    static int framesInState = 0;     // since the cursor jumped or the button changed
+    static bool yielded = false;      // the real mouse moved the cursor since
+    static float yieldX = 0.0f, yieldY = 0.0f;
+    static bool wasActive = false;
+
+    const tmoxr::UiPointer pointer = tmoxr::VrBridge::Instance().GetUiPointer();
+    const bool active = pointer.active && window && GameHasKeyboardFocus();
+    ++framesInState;
+    if (pointer.presses != seenPresses) {
+        seenPresses = pointer.presses;
+        clickPending = active;
+    }
+    if (!active) {
+        clickPending = false;
+        if (buttonDown) SendMouseButton(false);
+        buttonDown = false;
+        wasActive = false;
+        g_laserMovesCursor = false;
+        return;
+    }
+
+    POINT current{};
+    GetCursorPos(&current);
+    if (wasActive && !yielded && !CursorLeftByLaser(current)) {
+        // A controller lying on the desk must not fight the real mouse: leave
+        // the cursor alone until the laser really moves or clicks.
+        yielded = true;
+        yieldX = pointer.x;
+        yieldY = pointer.y;
+    }
+    if (!wasActive || pointer.pressed || clickPending ||
+        std::hypot(pointer.x - yieldX, pointer.y - yieldY) > 0.03f) yielded = false;
+    g_laserMovesCursor = !yielded;
+    RECT client{};
+    if (!yielded && GetClientRect(window, &client) && client.right > 0 && client.bottom > 0) {
+        POINT target{
+            std::clamp(static_cast<LONG>(pointer.x * static_cast<float>(client.right)), 0L, client.right - 1),
+            std::clamp(static_cast<LONG>(pointer.y * static_cast<float>(client.bottom)), 0L, client.bottom - 1)};
+        ClientToScreen(window, &target);
+        if (target.x != current.x || target.y != current.y) {
+            SetCursorPos(target.x, target.y);
+            if (!wasActive || std::abs(target.x - current.x) > 8 || std::abs(target.y - current.y) > 8) {
+                framesInState = 0;
+            }
+            // Where it really went: the game may confine the cursor.
+            GetCursorPos(&current);
+        }
+        g_laserCursor = current;
+    }
+    wasActive = true;
+
+    // Let the menu see the cursor arrive before the click, and keep the button
+    // down long enough to be noticed however quick the pull was.
+    if (clickPending && !buttonDown && framesInState >= 2) {
+        clickPending = false;
+        DWORD process = 0;
+        GetWindowThreadProcessId(WindowFromPoint(current), &process);
+        if (process == GetCurrentProcessId()) {  // never click another program's window
+            SendMouseButton(true);
+            buttonDown = true;
+            framesInState = 0;
+        }
+    } else if (buttonDown && !pointer.pressed && framesInState >= 2) {
+        SendMouseButton(false);
+        buttonDown = false;
+        framesInState = 0;
     }
 }
 
@@ -4117,6 +4261,8 @@ void CaptureMouseCursor(IDirect3DDevice9* device, HWND window) {
 
     CURSORINFO cursor{sizeof(cursor)};
     if (!GetCursorInfo(&cursor) || (cursor.flags & CURSOR_SHOWING) == 0) return;
+    if (CursorLeftByLaser(cursor.ptScreenPos)) return;
+    g_laserCursor = {LONG_MIN, LONG_MIN};
     POINT point = cursor.ptScreenPos;
     if (!ScreenToClient(window, &point)) return;
     RECT client{};
@@ -4605,6 +4751,7 @@ HRESULT STDMETHODCALLTYPE PresentHook(IDirect3DDevice9* device, const RECT* sour
     D3DDEVICE_CREATION_PARAMETERS creation{};
     HWND cursorWindow = window;
     if (!cursorWindow && SUCCEEDED(device->GetCreationParameters(&creation))) cursorWindow = creation.hFocusWindow;
+    DriveMouseWithLaser(cursorWindow);
     RenderSettingsOverlay(device, cursorWindow);
     RenderVibrantShadersOverlay(device);
     if (!g_settingsOverlayOpen) CaptureMouseCursor(device, cursorWindow);
@@ -4786,6 +4933,7 @@ HRESULT STDMETHODCALLTYPE BeginSceneHook(IDirect3DDevice9* device) {
         RemoveCullingFrustumHook();
     }
     UpdateControllerRaceState();
+    UpdateUiPointerRegion();
     tmoxr::VrBridge::Instance().OnBeginScene();
     UpdateSelectedCameraFromKeyboard();
     g_stereo.haveHeadPose = tmoxr::VrBridge::Instance().GetHeadPose(g_stereo.headPose);

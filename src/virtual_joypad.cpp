@@ -900,6 +900,10 @@ void SetControllerRaceActive(bool race) {
     }
 }
 
+bool ControllerRaceActive() {
+    return g_controllerRace.load(std::memory_order_relaxed);
+}
+
 void SetControllerMenuCaptured(bool captured) {
     g_controllerMenuCaptured.store(captured, std::memory_order_relaxed);
 }
@@ -909,6 +913,10 @@ void SetVrControllersEnabled(bool enabled) {
     if (previous != enabled) {
         log::Info(enabled ? "VR controllers enabled." : "VR controllers disabled ([Controllers] Enabled=0).");
     }
+}
+
+bool VrControllersEnabled() {
+    return g_controllersEnabled.load(std::memory_order_relaxed);
 }
 
 namespace {

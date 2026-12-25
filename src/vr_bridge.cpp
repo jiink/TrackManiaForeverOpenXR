@@ -264,6 +264,9 @@ struct VrBridge::Impl {
     PFN_xrGetActionStateFloat getActionFloat = nullptr;
     PFN_xrGetActionStateVector2f getActionVector2f = nullptr;
     PFN_xrGetCurrentInteractionProfile getInteractionProfile = nullptr;
+    // Laser pointer. Optional: the buttons and sticks work without it.
+    PFN_xrCreateActionSpace createActionSpace = nullptr;
+    PFN_xrLocateSpace locateSpace = nullptr;
 
     struct ControllerActions {
         XrActionSet set = XR_NULL_HANDLE;
@@ -280,7 +283,24 @@ struct VrBridge::Impl {
         XrAction menu = XR_NULL_HANDLE;
         XrAction leftStickClick = XR_NULL_HANDLE;
         XrAction rightStickClick = XR_NULL_HANDLE;
+        std::array<XrAction, 2> aim{};  // left, right
     } controllerActions;
+    // Laser pointer state; hand 0 is left, 1 is right.
+    struct LaserPointer {
+        std::array<XrSpace, 2> spaces{};
+        std::array<bool, 2> onRegion{};      // the hand pointed at the region last frame
+        std::array<bool, 2> triggerDown{};
+        std::array<bool, 2> captured{};      // this trigger pull belongs to the pointer, not the game
+        uint32_t hand = 1;
+        bool holdingStill = false;           // the aim is frozen at the pull until it really moves
+        XrVector3f start{};                  // beam start in the tracking space
+        UiPointer pointer;
+    } laser;
+    UiPointerRegion uiPointerRegion;
+    XrSwapchain laserSwapchain = XR_NULL_HANDLE;
+    std::vector<XrSwapchainImageD3D11KHR> laserImages;
+    bool laserImageReady = false;
+    int64_t colorSwapchainFormat = 0;
     bool controllerInputReady = false;
     bool controllerNeutralPublished = true;
     bool controllerActiveLogged = false;
@@ -1022,6 +1042,10 @@ struct VrBridge::Impl {
     void DestroySwapchains() {
         if (destroySwapchain) for (auto swapchain : swapchains) destroySwapchain(swapchain);
         if (uiSwapchain != XR_NULL_HANDLE && destroySwapchain) destroySwapchain(uiSwapchain);
+        if (laserSwapchain != XR_NULL_HANDLE && destroySwapchain) destroySwapchain(laserSwapchain);
+        laserSwapchain = XR_NULL_HANDLE;
+        laserImages.clear();
+        laserImageReady = false;
         uiSwapchain = XR_NULL_HANDLE;
         uiImages.clear();
         swapchains.clear();
@@ -1066,6 +1090,7 @@ struct VrBridge::Impl {
         d3d11Device = nullptr;
         // Actions belong to the destroyed instance.
         controllerActions = ControllerActions{};
+        laser = LaserPointer{};  // its spaces belong to the destroyed session
         controllerInputReady = false;
         PublishNeutralControllers();
         sessionState = XR_SESSION_STATE_UNKNOWN;
@@ -1133,6 +1158,11 @@ struct VrBridge::Impl {
             LoadProc(getProc, instance, "xrGetCurrentInteractionProfile", getInteractionProfile);
     }
 
+    bool LoadPointerFunctions() {
+        return LoadProc(getProc, instance, "xrCreateActionSpace", createActionSpace) &&
+            LoadProc(getProc, instance, "xrLocateSpace", locateSpace);
+    }
+
     using SuggestedBinding = std::pair<XrAction, const char*>;
 
     // A profile the runtime rejects only loses that profile's bindings.
@@ -1161,6 +1191,8 @@ struct VrBridge::Impl {
     void SuggestControllerBindings() {
         const auto& c = controllerActions;
         SuggestProfile("/interaction_profiles/oculus/touch_controller", {
+            {c.aim[0], "/user/hand/left/input/aim/pose"},
+            {c.aim[1], "/user/hand/right/input/aim/pose"},
             {c.leftStick, "/user/hand/left/input/thumbstick"},
             {c.rightStick, "/user/hand/right/input/thumbstick"},
             {c.leftTrigger, "/user/hand/left/input/trigger/value"},
@@ -1177,6 +1209,8 @@ struct VrBridge::Impl {
         });
         // Index has no menu button: the left B pauses and the left A changes camera.
         SuggestProfile("/interaction_profiles/valve/index_controller", {
+            {c.aim[0], "/user/hand/left/input/aim/pose"},
+            {c.aim[1], "/user/hand/right/input/aim/pose"},
             {c.leftStick, "/user/hand/left/input/thumbstick"},
             {c.rightStick, "/user/hand/right/input/thumbstick"},
             {c.leftTrigger, "/user/hand/left/input/trigger/value"},
@@ -1192,6 +1226,8 @@ struct VrBridge::Impl {
         });
         // Vive wands: trackpads act as sticks, the left grip changes camera.
         SuggestProfile("/interaction_profiles/htc/vive_controller", {
+            {c.aim[0], "/user/hand/left/input/aim/pose"},
+            {c.aim[1], "/user/hand/right/input/aim/pose"},
             {c.leftStick, "/user/hand/left/input/trackpad"},
             {c.rightStick, "/user/hand/right/input/trackpad"},
             {c.leftTrigger, "/user/hand/left/input/trigger/value"},
@@ -1236,7 +1272,9 @@ struct VrBridge::Impl {
             make(c.y, XR_ACTION_TYPE_BOOLEAN_INPUT, "button_y", "Change camera") &&
             make(c.menu, XR_ACTION_TYPE_BOOLEAN_INPUT, "menu", "Pause") &&
             make(c.leftStickClick, XR_ACTION_TYPE_BOOLEAN_INPUT, "left_stick_click", "Left stick press") &&
-            make(c.rightStickClick, XR_ACTION_TYPE_BOOLEAN_INPUT, "right_stick_click", "Right stick press");
+            make(c.rightStickClick, XR_ACTION_TYPE_BOOLEAN_INPUT, "right_stick_click", "Right stick press") &&
+            make(c.aim[0], XR_ACTION_TYPE_POSE_INPUT, "left_aim", "Left menu pointer") &&
+            make(c.aim[1], XR_ACTION_TYPE_POSE_INPUT, "right_aim", "Right menu pointer");
         if (!created) return;
         SuggestControllerBindings();
         XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
@@ -1244,6 +1282,14 @@ struct VrBridge::Impl {
         attach.actionSets = &controllerActions.set;
         if (!Check(attachActionSets(session, &attach), "xrAttachSessionActionSets")) return;
         controllerInputReady = true;
+        if (LoadPointerFunctions()) {
+            for (size_t hand = 0; hand < laser.spaces.size(); ++hand) {
+                XrActionSpaceCreateInfo info{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+                info.action = c.aim[hand];
+                info.poseInActionSpace.orientation.w = 1.0f;
+                Check(createActionSpace(session, &info, &laser.spaces[hand]), "xrCreateActionSpace");
+            }
+        }
         log::Info("VR controller actions are attached to the OpenXR session.");
     }
 
@@ -1268,9 +1314,245 @@ struct VrBridge::Impl {
 
     void PublishNeutralControllers() {
         controllerButtons = 0;
+        laser.triggerDown = {};
+        laser.captured = {};
+        laser.pointer.pressed = false;
         if (controllerNeutralPublished) return;
         controllerNeutralPublished = true;
         PublishControllerState({});
+    }
+
+    // A trigger pulled while its controller points at the menu clicks there, so
+    // the game's buttons do not see it until it is released. A trigger that was
+    // already held (accelerating into the pause menu) is not a click.
+    void CapturePointerTriggers(ControllerState& state) {
+        constexpr std::array<ControllerButton, 2> triggers{kLeftTrigger, kRightTrigger};
+        for (uint32_t hand = 0; hand < triggers.size(); ++hand) {
+            const bool down = state.Pressed(triggers[hand]);
+            const bool pulled = down && !laser.triggerDown[hand];
+            laser.triggerDown[hand] = down;
+            if (!down) laser.captured[hand] = false;
+            if (pulled && laser.onRegion[hand]) {
+                laser.captured[hand] = true;
+                // The other hand's click finishes before this one can start.
+                if (!laser.captured[1 - hand]) {
+                    if (laser.hand != hand) laser.pointer.active = false;  // no smoothing between hands
+                    laser.hand = hand;
+                    laser.holdingStill = true;
+                    laser.pointer.pressed = true;
+                    ++laser.pointer.presses;
+                }
+            }
+            if (laser.captured[hand]) state.buttons &= ~(1u << triggers[hand]);
+        }
+        if (!laser.captured[laser.hand]) laser.pointer.pressed = false;
+    }
+
+    // The UI screen: two metres in front of the captured head-pose origin.
+    XrPosef UiScreenPose() const {
+        const XrVector3f offset = Rotate(baseHeadPose.orientation, {0.0f, 0.0f, -2.0f});
+        return {baseHeadPose.orientation, {baseHeadPose.position.x + offset.x,
+            baseHeadPose.position.y + offset.y, baseHeadPose.position.z + offset.z}};
+    }
+
+    XrExtent2Df UiScreenSize() const {
+        return {1.6f, 1.6f * static_cast<float>(sourceHeight) / static_cast<float>(sourceWidth)};
+    }
+
+    // Points on the UI screen in its 0..1 coordinates, lifted towards the viewer.
+    XrVector3f UiScreenPoint(float x, float y, float lift) const {
+        const XrPosef pose = UiScreenPose();
+        const XrExtent2Df size = UiScreenSize();
+        const XrVector3f offset = Rotate(pose.orientation,
+            {(x - 0.5f) * size.width, (0.5f - y) * size.height, lift});
+        return {pose.position.x + offset.x, pose.position.y + offset.y, pose.position.z + offset.z};
+    }
+
+    // Finds where the controllers point on the UI screen, once per frame.
+    void UpdateLaserPointer() {
+        laser.onRegion = {};
+        UiPointer& pointer = laser.pointer;
+        if (!uiPointerRegion.enabled || !controllerInputReady || !sessionRunning ||
+            sessionState != XR_SESSION_STATE_FOCUSED || !activeFrameState.shouldRender ||
+            !haveBaseHeadPose || !sourceWidth || !sourceHeight) {
+            pointer.active = false;
+            return;
+        }
+        const XrPosef screen = UiScreenPose();
+        const XrExtent2Df size = UiScreenSize();
+        std::array<XrVector2f, 2> hits{};
+        std::array<XrVector3f, 2> starts{};
+        std::array<bool, 2> hit{};
+        for (size_t hand = 0; hand < laser.spaces.size(); ++hand) {
+            if (laser.spaces[hand] == XR_NULL_HANDLE) continue;
+            XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+            constexpr XrSpaceLocationFlags required =
+                XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            if (XR_FAILED(locateSpace(laser.spaces[hand], space, activeFrameState.predictedDisplayTime, &location)) ||
+                (location.locationFlags & required) != required) continue;
+            const XrVector3f& position = location.pose.position;
+            const XrVector3f forward = Rotate(Normalize(location.pose.orientation), {0.0f, 0.0f, -1.0f});
+            // Intersect in the screen's own axes: it is the z = 0 plane, seen from +z.
+            const XrQuaternionf toScreen = Conjugate(screen.orientation);
+            const XrVector3f origin = Rotate(toScreen, {position.x - screen.position.x,
+                position.y - screen.position.y, position.z - screen.position.z});
+            const XrVector3f direction = Rotate(toScreen, forward);
+            if (origin.z <= 0.0f || direction.z >= -0.01f) continue;
+            const float distance = -origin.z / direction.z;
+            hits[hand] = {(origin.x + direction.x * distance) / size.width + 0.5f,
+                          0.5f - (origin.y + direction.y * distance) / size.height};
+            // Start just ahead of the controller instead of inside it.
+            const float gap = std::min(0.04f, distance * 0.5f);
+            starts[hand] = {position.x + forward.x * gap, position.y + forward.y * gap, position.z + forward.z * gap};
+            hit[hand] = true;
+            const auto& region = uiPointerRegion;
+            laser.onRegion[hand] = hits[hand].x >= region.left && hits[hand].x <= region.right &&
+                hits[hand].y >= region.top && hits[hand].y <= region.bottom;
+        }
+        if (!pointer.pressed && !laser.onRegion[laser.hand] && laser.onRegion[1 - laser.hand]) {
+            laser.hand = 1 - laser.hand;
+            pointer.active = false;
+        }
+        const uint32_t hand = laser.hand;
+        // A drag (scroll bars, sliders) may leave the region until released.
+        if (!hit[hand] || !(laser.onRegion[hand] || pointer.pressed)) {
+            pointer.active = false;
+            return;
+        }
+        const float x = std::clamp(hits[hand].x, 0.0f, 1.0f);
+        const float y = std::clamp(hits[hand].y, 0.0f, 1.0f);
+        laser.start = starts[hand];
+        if (!pointer.active) {
+            pointer.active = true;
+            pointer.x = x;
+            pointer.y = y;
+            return;
+        }
+        const float moved = std::hypot(x - pointer.x, y - pointer.y);
+        // Pulling the trigger tips the controller; keep the click where it was aimed.
+        if (!pointer.pressed || moved > 0.02f) laser.holdingStill = false;
+        if (laser.holdingStill) return;
+        // Steady the hand's tremor without lagging behind real movement.
+        const float follow = std::clamp(0.2f + moved * 40.0f, 0.2f, 1.0f);
+        pointer.x += (x - pointer.x) * follow;
+        pointer.y += (y - pointer.y) * follow;
+    }
+
+    // One small image holds the beam and the dot (normal and pressed).
+    static constexpr int32_t kLaserImageWidth = 160;
+    static constexpr int32_t kLaserImageHeight = 64;
+
+    bool PrepareLaserImage() {
+        if (laserImageReady) return true;
+        if (laserSwapchain == XR_NULL_HANDLE || laserImages.empty()) return false;
+        const bool srgb = colorSwapchainFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        std::vector<uint32_t> pixels(kLaserImageWidth * kLaserImageHeight);
+        const auto put = [&](int32_t x, int32_t y, float red, float green, float blue, float alpha) {
+            const auto channel = [&](float value) {
+                value *= alpha;  // the layers blend premultiplied colour
+                if (srgb) value = value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
+                return static_cast<uint32_t>(std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f));
+            };
+            pixels[y * kLaserImageWidth + x] = static_cast<uint32_t>(std::lround(alpha * 255.0f)) << 24 |
+                channel(red) << 16 | channel(green) << 8 | channel(blue);
+        };
+        for (int32_t y = 0; y < kLaserImageHeight; ++y) {
+            // Beam, columns 0-31: soft edges, fading in from the controller (bottom).
+            for (int32_t x = 0; x < 32; ++x) {
+                const float across = std::clamp((14.0f - std::abs(static_cast<float>(x) - 15.5f)) / 8.0f, 0.0f, 1.0f);
+                const float along = 1.0f - static_cast<float>(y) / static_cast<float>(kLaserImageHeight - 1);
+                put(x, y, 0.35f, 0.75f, 1.0f, across * (0.25f + 0.6f * along));
+            }
+            // Dots, columns 32-95 and 96-159: a dark rim keeps them visible on bright menus.
+            for (int32_t x = 32; x < kLaserImageWidth; ++x) {
+                const bool pressed = x >= 96;
+                const float radius = std::hypot(static_cast<float>(x - (pressed ? 96 : 32)) - 31.5f,
+                                                static_cast<float>(y) - 31.5f);
+                const float alpha = std::clamp(30.0f - radius, 0.0f, 1.0f);
+                const float fill = std::clamp(22.0f - radius, 0.0f, 1.0f);
+                put(x, y, (pressed ? 0.1f : 1.0f) * fill, (pressed ? 0.6f : 1.0f) * fill, fill, alpha);
+            }
+        }
+        uint32_t index = 0;
+        XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wait.timeout = XR_INFINITE_DURATION;
+        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        if (!Check(acquireImage(laserSwapchain, &acquire, &index), "xrAcquireSwapchainImage(laser)") ||
+            !Check(waitImage(laserSwapchain, &wait), "xrWaitSwapchainImage(laser)")) {
+            destroySwapchain(laserSwapchain);
+            laserSwapchain = XR_NULL_HANDLE;
+            return false;
+        }
+        d3d11Context->UpdateSubresource(laserImages[index].texture, 0, nullptr, pixels.data(),
+            kLaserImageWidth * sizeof(uint32_t), 0);
+        d3d11Context->Flush();
+        laserImageReady = Check(releaseImage(laserSwapchain, &release), "xrReleaseSwapchainImage(laser)");
+        return laserImageReady;
+    }
+
+    // Fills the beam and dot layers for this frame. False when there is no laser.
+    bool BuildLaserLayers(XrCompositionLayerQuad& beam, XrCompositionLayerQuad& dot) {
+        const UiPointer& pointer = laser.pointer;
+        if (!pointer.active || activeViews.size() < 2 || !PrepareLaserImage()) return false;
+        const auto subtract = [](const XrVector3f& a, const XrVector3f& b) {
+            return XrVector3f{a.x - b.x, a.y - b.y, a.z - b.z};
+        };
+        const auto cross = [](const XrVector3f& a, const XrVector3f& b) {
+            return XrVector3f{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+        };
+        const auto length = [](const XrVector3f& a) { return std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); };
+        const auto scale = [](const XrVector3f& a, float factor) {
+            return XrVector3f{a.x * factor, a.y * factor, a.z * factor};
+        };
+        for (auto* quad : {&beam, &dot}) {
+            quad->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            quad->space = space;
+            quad->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            quad->subImage.swapchain = laserSwapchain;
+        }
+        dot.pose = UiScreenPose();
+        dot.pose.position = UiScreenPoint(pointer.x, pointer.y, 0.002f);
+        const float dotSize = pointer.pressed ? 0.018f : 0.022f;
+        dot.size = {dotSize, dotSize};
+        dot.subImage.imageRect = {{pointer.pressed ? 96 : 32, 0}, {64, kLaserImageHeight}};
+
+        // The beam is a thin strip along the ray (its +Y), turned to face the head.
+        const XrVector3f end = dot.pose.position;
+        const XrVector3f along = subtract(end, laser.start);
+        const float beamLength = length(along);
+        const XrVector3f middle = scale({laser.start.x + end.x, laser.start.y + end.y, laser.start.z + end.z}, 0.5f);
+        const XrVector3f& left = activeViews[0].pose.position;
+        const XrVector3f& right = activeViews[1].pose.position;
+        const XrVector3f head = scale({left.x + right.x, left.y + right.y, left.z + right.z}, 0.5f);
+        const XrVector3f side = cross(along, subtract(head, middle));
+        const float sideLength = length(side);
+        if (beamLength < 0.01f || sideLength < 0.0001f) return false;
+        const XrVector3f axisY = scale(along, 1.0f / beamLength);
+        const XrVector3f axisX = scale(side, 1.0f / sideLength);
+        const XrVector3f axisZ = cross(axisX, axisY);
+        beam.pose = {QuaternionFromAxes(axisX, axisY, axisZ), middle};
+        beam.size = {0.006f, beamLength};
+        beam.subImage.imageRect = {{0, 0}, {32, kLaserImageHeight}};
+        return true;
+    }
+
+    static XrQuaternionf QuaternionFromAxes(const XrVector3f& x, const XrVector3f& y, const XrVector3f& z) {
+        const float trace = x.x + y.y + z.z;
+        if (trace > 0.0f) {
+            const float s = 2.0f * std::sqrt(trace + 1.0f);
+            return Normalize({(y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, 0.25f * s});
+        }
+        if (x.x > y.y && x.x > z.z) {
+            const float s = 2.0f * std::sqrt(1.0f + x.x - y.y - z.z);
+            return Normalize({0.25f * s, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s});
+        }
+        if (y.y > z.z) {
+            const float s = 2.0f * std::sqrt(1.0f + y.y - x.x - z.z);
+            return Normalize({(y.x + x.y) / s, 0.25f * s, (z.y + y.z) / s, (z.x - x.z) / s});
+        }
+        const float s = 2.0f * std::sqrt(1.0f + z.z - x.x - y.y);
+        return Normalize({(z.x + x.z) / s, (z.y + y.z) / s, 0.25f * s, (x.y - y.x) / s});
     }
 
     // Reads the controllers once per frame. OpenXR only delivers input while
@@ -1345,6 +1627,7 @@ struct VrBridge::Impl {
             return;
         }
         controllerButtons = state.buttons;
+        CapturePointerTriggers(state);
         state.connected = true;
         controllerNeutralPublished = false;
         PublishControllerState(state);
@@ -1517,6 +1800,19 @@ struct VrBridge::Impl {
         if (!Check(enumerateImages(uiSwapchain, uiImageCount, &uiImageCount, uiBase), "xrEnumerateSwapchainImages(UI data)")) return false;
         log::Info("OpenXR virtual-screen UI swapchain: " + std::to_string(sourceWidth) + "x" +
             std::to_string(sourceHeight) + ", " + std::to_string(uiImageCount) + " images.");
+        // Without its image the laser is not drawn, but pointing still works.
+        colorSwapchainFormat = swapchainFormat;
+        XrSwapchainCreateInfo laserInfo = uiInfo;
+        laserInfo.width = kLaserImageWidth;
+        laserInfo.height = kLaserImageHeight;
+        uint32_t laserImageCount = 0;
+        if (Check(createSwapchain(session, &laserInfo, &laserSwapchain), "xrCreateSwapchain(laser)") &&
+            Check(enumerateImages(laserSwapchain, 0, &laserImageCount, nullptr), "xrEnumerateSwapchainImages(laser count)")) {
+            laserImages.assign(laserImageCount, XrSwapchainImageD3D11KHR{XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR});
+            if (!Check(enumerateImages(laserSwapchain, laserImageCount, &laserImageCount,
+                    reinterpret_cast<XrSwapchainImageBaseHeader*>(laserImages.data())),
+                    "xrEnumerateSwapchainImages(laser data)")) laserImages.clear();
+        }
         return true;
     }
 
@@ -1723,7 +2019,10 @@ struct VrBridge::Impl {
         frameBegun = true;
         activeViewsLocated = false;
         activeViews.assign(swapchains.size(), XrView{XR_TYPE_VIEW});
-        if (!activeFrameState.shouldRender) return;
+        if (!activeFrameState.shouldRender) {
+            UpdateLaserPointer();
+            return;
+        }
         XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
         locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
         locate.displayTime = activeFrameState.predictedDisplayTime;
@@ -1737,6 +2036,7 @@ struct VrBridge::Impl {
             UpdateHeadPose(activeViews, viewState.viewStateFlags, activeFrameState.predictedDisplayTime);
             UpdateRenderConfiguration(activeViews);
         }
+        UpdateLaserPointer();
     }
 
     void Present() {
@@ -1843,7 +2143,9 @@ struct VrBridge::Impl {
         std::vector<XrCompositionLayerProjectionView> projectionViews;
         XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         XrCompositionLayerQuad uiLayer{XR_TYPE_COMPOSITION_LAYER_QUAD};
-        std::array<const XrCompositionLayerBaseHeader*, 2> layers{};
+        XrCompositionLayerQuad laserBeam{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        XrCompositionLayerQuad laserDot{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        std::array<const XrCompositionLayerBaseHeader*, 4> layers{};
         uint32_t layerCount = 0;
         const auto transferStart = std::chrono::steady_clock::now();
         if (activeFrameState.shouldRender && activeViewsLocated) {
@@ -2052,21 +2354,19 @@ struct VrBridge::Impl {
                             }
                             if (uiCopied) {
                                 d3d11TransferIssued = true;
-                                const XrVector3f screenOffset = Rotate(baseHeadPose.orientation, {0.0f, 0.0f, -2.0f});
                                 uiLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                                 uiLayer.space = space;
                                 uiLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-                                uiLayer.pose.orientation = baseHeadPose.orientation;
-                                uiLayer.pose.position = {
-                                    baseHeadPose.position.x + screenOffset.x,
-                                    baseHeadPose.position.y + screenOffset.y,
-                                    baseHeadPose.position.z + screenOffset.z};
-                                uiLayer.size.width = 1.6f;
-                                uiLayer.size.height = 1.6f * static_cast<float>(sourceHeight) / static_cast<float>(sourceWidth);
+                                uiLayer.pose = UiScreenPose();
+                                uiLayer.size = UiScreenSize();
                                 uiLayer.subImage.swapchain = uiSwapchain;
                                 uiLayer.subImage.imageRect.extent.width = static_cast<int32_t>(sourceWidth);
                                 uiLayer.subImage.imageRect.extent.height = static_cast<int32_t>(sourceHeight);
                                 layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&uiLayer);
+                                if (BuildLaserLayers(laserBeam, laserDot)) {
+                                    layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&laserBeam);
+                                    layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&laserDot);
+                                }
                             }
                         }
                         if (!useSharedUi && !useD3D9On12Ui) uiReadback->UnlockRect();
@@ -2282,6 +2582,18 @@ bool VrBridge::GetRenderConfiguration(RenderConfiguration& configuration) {
     if (!impl_->haveRenderConfiguration) return false;
     configuration = impl_->renderConfiguration;
     return true;
+}
+
+void VrBridge::SetUiPointerRegion(const UiPointerRegion& region) {
+    if (!impl_) return;
+    std::scoped_lock lock(impl_->mutex);
+    impl_->uiPointerRegion = region;
+}
+
+UiPointer VrBridge::GetUiPointer() {
+    if (!impl_) return {};
+    std::scoped_lock lock(impl_->mutex);
+    return impl_->laser.pointer;
 }
 
 void VrBridge::SetRecenterOnTrackingJump(bool enabled) {

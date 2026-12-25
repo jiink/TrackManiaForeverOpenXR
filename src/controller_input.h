@@ -80,6 +80,7 @@ void PublishControllerState(const ControllerState& state);
 
 // Race/menu signal from the D3D9 proxy; decides which mapping applies.
 void SetControllerRaceActive(bool race);
+bool ControllerRaceActive();
 
 // True while the in-headset settings panel is open: the controllers then
 // drive the panel only, and send nothing to the game. Buttons held when this
@@ -88,6 +89,7 @@ void SetControllerMenuCaptured(bool captured);
 
 // [Controllers] Enabled in TMFOXR.ini. Disabled controllers read neutral.
 void SetVrControllersEnabled(bool enabled);
+bool VrControllersEnabled();
 
 // The camera (1-3) a controller button selected since the last call, or 0.
 // The proxy cannot see injected DirectInput keys through GetAsyncKeyState.

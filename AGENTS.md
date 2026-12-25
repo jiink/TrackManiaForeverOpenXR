@@ -72,6 +72,20 @@ and put `TMFOXR.dll`, `TMFOXR.defaults.ini`,
 `DearImGui-LICENSE.txt` and the Win32 `openxr_loader.dll`
 (`dlls\32-bit\openxr_loader.dll`) in it.
 
+### Testing without a headset
+
+`tests/simulated_openxr_runtime.cpp` (CMake target `simulated_openxr_runtime`)
+is a pretend 32-bit headset with Touch controllers. `tests/simulated_headset.py`
+launches a game with it, aims and clicks the controllers, and saves pictures of
+what the headset would show; see its docstring.
+
+Run it on a separate copy of the game, not the Steam install: copy the
+executable and DLLs, make junctions to `GameData` and `Packs`, add `d3d9.dll`,
+`openxr_loader.dll` and `TMFOXR.defaults.ini`, and set another `UserSubDir` in
+the copy's `Nadeo.ini` so that the user's profile and scores are not touched.
+`TMFOXR.ini` and `TMFOXR.log` are still the shared ones: back them up. Remove
+the junctions with `rmdir` before deleting the copy.
+
 ### Settings and log
 
 Both products share the same files, in the user's Documents folder (which may

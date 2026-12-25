@@ -104,6 +104,18 @@ target_compile_definitions(virtual_joypad_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMI
 target_include_directories(virtual_joypad_smoke PRIVATE src)
 target_link_libraries(virtual_joypad_smoke PRIVATE dinput8 dxguid user32)
 
+# A pretend 32-bit OpenXR headset for testing in the real game without hardware;
+# driven by tests/simulated_headset.py.
+add_library(simulated_openxr_runtime MODULE EXCLUDE_FROM_ALL tests/simulated_openxr_runtime.cpp)
+target_compile_features(simulated_openxr_runtime PRIVATE cxx_std_20)
+target_compile_definitions(simulated_openxr_runtime PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX XR_USE_GRAPHICS_API_D3D11)
+target_include_directories(simulated_openxr_runtime PRIVATE
+  "${openxr_headers_SOURCE_DIR}/src"
+  "${openxr_headers_BINARY_DIR}/include"
+)
+target_link_libraries(simulated_openxr_runtime PRIVATE d3d11 dxgi)
+add_dependencies(simulated_openxr_runtime headers)
+
 set_target_properties(d3d9 PROPERTIES
   OUTPUT_NAME "d3d9"
   ARCHIVE_OUTPUT_NAME "TMFOXR"

@@ -75,6 +75,8 @@ You can install this mod manually, or with a mod loader. The manual method takes
 
 ![VR controller controls](docs/quest-controls.png)
 
+You can point and click to navigate menus, or use thumbstick and buttons.
+
 You can change which button does what on the Controls tab of the VR settings (see [In-VR settings](#in-vr-settings)). Or edit `Documents\TrackMania\TMFOXR.ini`, under `[Controllers]`. If your file doesn't have these lines yet, add the ones you want to change; any you leave out keep the default. Changes apply as soon as you save the file.
 
 ```ini
